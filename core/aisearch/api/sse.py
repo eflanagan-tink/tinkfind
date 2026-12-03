@@ -6,6 +6,10 @@ Each event is an ``event:`` line and a single-line JSON ``data:`` line. Send
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+
 from pydantic import BaseModel
 
 SSE_MEDIA_TYPE = "text/event-stream"
@@ -29,3 +33,30 @@ def format_model(event: BaseModel) -> str:
     if not name:
         raise ValueError(f"{type(event).__name__} is internal and is never sent to clients.")
     return format_event(name, event)
+
+
+async def with_keepalive(frames: AsyncIterator[str], interval: float = 15.0) -> AsyncIterator[str]:
+    """Pass ``frames`` through, adding a keepalive comment whenever nothing was sent for
+    ``interval`` seconds, so proxies keep an idle stream open. The producer keeps running while a
+    keepalive goes out. Closing this generator (client disconnect) closes ``frames`` too."""
+    pending: asyncio.Future[str] = asyncio.ensure_future(anext(frames))
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                yield KEEPALIVE
+                continue
+            try:
+                frame = pending.result()
+            except StopAsyncIteration:
+                return
+            yield frame
+            pending = asyncio.ensure_future(anext(frames))
+    finally:
+        if not pending.done():
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                await pending
+        aclose = getattr(frames, "aclose", None)
+        if aclose is not None:
+            await aclose()

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from aisearch.api.deps import AnswerPrincipal, SearchPrincipal
-from aisearch.api.schemas import AnswerRequest, Problem, SearchRequest, SearchResponse
+from aisearch.api.deps import SearchPrincipal
+from aisearch.api.schemas import Problem, SearchRequest, SearchResponse
 from aisearch.errors import NotImplementedYetError
 
 router = APIRouter(tags=["Search"])
@@ -28,16 +28,3 @@ _errors = {code: {"model": Problem} for code in (400, 401, 403, 422, 429, 503)}
 )
 async def search(body: SearchRequest, principal: SearchPrincipal) -> SearchResponse:
     raise NotImplementedYetError("search")
-
-
-@router.post(
-    "/answer",
-    operation_id="answer",
-    responses={
-        200: {"content": {"text/event-stream": {}}, "description": "An SSE stream."},
-        **_errors,
-    },
-    summary="Organised results and a cited summary, streamed",
-)
-async def answer(body: AnswerRequest, principal: AnswerPrincipal) -> None:
-    raise NotImplementedYetError("answer")
