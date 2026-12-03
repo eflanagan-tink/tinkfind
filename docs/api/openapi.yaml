@@ -1,0 +1,1369 @@
+openapi: 3.1.0
+info:
+  title: Tink AI Search core API
+  version: 0.1.0
+  summary: Versioned REST contract of the AI Search core service (draft v0).
+  description: |
+    Contract between the AI Search core service and its clients: CMS plugins,
+    the sitemap crawler, monitoring, and (for plugin-less sites only) the
+    `<ai-search>` web component.
+
+    **Status: draft v0 for review (Phase 0).** The contract is frozen as v1 at
+    the end of Phase 3. After the freeze, changes are additive only and
+    breaking changes go to `/v2`. Values marked **Proposal** are suggestions
+    to confirm in review, not decisions.
+
+    The canonical document schema is described field by field in
+    `docs/api/document-schema.md`.
+
+    ## Tenancy
+
+    One site is one tenant, with its own index. The tenant is derived from the
+    API key, so no endpoint takes a site identifier. A key can never read or
+    write another site's documents.
+
+    ## Authentication
+
+    - **Secret site key** (`siteKey`, `Authorization: Bearer <key>`): one per
+      site. Required for every write and for the plugin proxy's search and
+      answer calls. Held server-side by the plugin or crawler and never sent
+      to a browser.
+    - **Search-only public key** (`publicKey`, `X-Search-Key: <key>`): for
+      plugin-less sites whose widget calls the core directly. Accepted only on
+      `POST /v1/search` and `POST /v1/answer`. Restricted to the site's
+      registered domains: the browser's `Origin` header must match one of
+      them, otherwise the request is refused with 403. The public key is
+      visible to anyone who loads the page, so it grants nothing beyond search
+      on public content, and is rate limited per visitor like any other
+      caller. A secret key presented in `X-Search-Key`, or a public key
+      presented as a bearer token, is refused with 401.
+
+    A request with a missing or unknown key gets 401. A valid public key used
+    on any other endpoint gets 403.
+
+    ## End-user IP for per-visitor rate limiting
+
+    Widget traffic reaches the core through the plugin's proxy, so the core
+    sees the proxy's address. The proxy forwards the visitor's address in the
+    `X-End-User-IP` header (**Proposal** for the header name) on every search
+    and answer call. The core honours it only on requests authenticated with a
+    secret site key. On public-key requests it is ignored and the core uses
+    the connection address as set by its trusted proxy chain. The address is
+    used only to key rate-limit counters; the core never logs it in clear or
+    stores it.
+
+    ## Rate limiting
+
+    Limits apply per site and per visitor. A request over a limit gets 429
+    with a `Retry-After` header (seconds) and a Problem body.
+
+    ## Errors
+
+    Every error response is `application/problem+json` (RFC 9457), with the
+    same shape on every endpoint, see the `Problem` schema. Problem `type`
+    values are URNs of the form `urn:tink:ai-search:problem:<slug>`.
+
+    ## Conventions
+
+    - Path prefix `/v1` carries the major version.
+    - Times are RFC 3339 in UTC or with an offset.
+    - Custom actions use a `:verb` suffix (`documents:bulk`,
+      `reindex/{generation}:complete`). Send that colon as is; do not
+      percent-encode it.
+    - Every response carries `X-Request-Id`. A client may send its own
+      `X-Request-Id` (1 to 64 characters) and the core echoes it, so logs and
+      traces correlate across plugin, core and LLM.
+servers:
+  - url: https://{host}
+    description: >-
+      Per environment (INT, QA, PP, PROD). Hosts are not yet assigned.
+    variables:
+      host:
+        default: ai-search.example.com
+        description: Core service host name for the target environment.
+tags:
+  - name: Documents
+    description: Write path used by plugins and the crawler. Secret site key only.
+  - name: Reindex
+    description: Full reindex by generation. Secret site key only.
+  - name: Search
+    description: Read path used by the plugin proxy, or by the widget on plugin-less sites.
+  - name: Operations
+    description: Monitoring.
+security:
+  - siteKey: []
+paths:
+  /v1/documents/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    put:
+      operationId: upsertDocument
+      tags: [Documents]
+      summary: Add or update one document
+      description: |
+        Creates the document, or fully replaces it if it exists (all of its
+        chunks are replaced). The body's `id` must equal the path `id` after
+        URL decoding, otherwise the request is refused with 422.
+
+        Idempotent: sending the same request again leaves the index in the
+        same state and returns 200. Returns 201 the first time the document is
+        created and 200 when it replaces an existing one.
+
+        **Proposal:** the call is synchronous. It returns once the document is
+        chunked, embedded and written, so a 2xx means the content is durable.
+        The index may take about a second to make it searchable. A write that
+        arrives with an older `updated_at` than the stored document still
+        replaces it (last write wins); `updated_at` is not used for conflict
+        detection in v0.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Document"
+            examples:
+              article:
+                $ref: "#/components/examples/DocumentArticle"
+      responses:
+        "200":
+          description: An existing document was replaced.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentReceipt"
+        "201":
+          description: The document was created.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+            Location:
+              description: Canonical URL of the document resource, with `:` percent-encoded.
+              schema:
+                type: string
+                examples: ["/v1/documents/123%3Afr"]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentReceipt"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteDocument
+      tags: [Documents]
+      summary: Remove one document
+      description: |
+        Removes the document and all of its chunks. Called when content is
+        deleted or unpublished.
+
+        Idempotent: returns 204 whether or not the document existed, so a
+        retry after a timeout never fails.
+      responses:
+        "204":
+          description: The document is not in the index (it was removed, or never existed).
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/documents:
+    delete:
+      operationId: deleteDocuments
+      tags: [Documents]
+      summary: Remove all of the site's documents, optionally by type or locale
+      description: |
+        Removes every document of the calling site that matches the filters.
+        With no filter it empties the site's index. With both filters, a
+        document must match both. Maps to `deleteAllIndexItems` in the Drupal
+        Search API backend.
+
+        Idempotent: matching nothing is not an error.
+
+        **Proposal to review:** this call is destructive and takes no
+        confirmation. A safeguard (for example a required `confirm=true` when
+        no filter is given) is not in the v0 contract.
+      parameters:
+        - name: type
+          in: query
+          required: false
+          description: Only remove documents of this content type.
+          schema:
+            $ref: "#/components/schemas/DocumentType"
+        - name: locale
+          in: query
+          required: false
+          description: Only remove documents of this locale.
+          schema:
+            $ref: "#/components/schemas/Locale"
+      responses:
+        "200":
+          description: The matching documents were removed.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/documents:bulk:
+    post:
+      operationId: bulkUpsertDocuments
+      tags: [Documents, Reindex]
+      summary: Batch upsert for a full reindex
+      description: |
+        Upserts up to 500 documents (**Proposal** for the limit) in one call.
+        Every batch of one full reindex carries the same `generation`. Each
+        document written by a batch is marked as refreshed in that generation;
+        see `POST /v1/reindex/{generation}:complete`.
+
+        Idempotent: re-sending a batch is safe and changes nothing.
+
+        Validation is per document. A document that fails validation is
+        reported in `rejected` and does not stop the others, so the call
+        returns 200 when the envelope is valid even if some documents were
+        rejected. Callers must check `rejected`. An invalid envelope (bad
+        `generation`, more than 500 documents, malformed JSON) is refused as a
+        whole with 400 or 422 and nothing is written.
+
+        **Proposal:** a request body over 16 MiB is refused with 413. A
+        document `body` is limited to 200 000 characters.
+
+        A batch sent for a generation that was already completed is refused
+        with 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkRequest"
+            examples:
+              batch:
+                $ref: "#/components/examples/BulkBatch"
+      responses:
+        "200":
+          description: The batch was processed. Check `rejected` for documents that were not written.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/reindex/{generation}:complete:
+    post:
+      operationId: completeReindex
+      tags: [Reindex]
+      summary: End a full reindex
+      description: |
+        Deletes the site's documents that were not refreshed in this
+        generation. This is how content removed while the plugin was not
+        listening leaves the index.
+
+        A document counts as refreshed in a generation if it was written by a
+        `documents:bulk` batch with that `generation`, or by
+        `PUT /v1/documents/{id}`, at or after the moment the core received the
+        generation's first batch. This keeps a live edit saved during a long
+        reindex from being deleted at the end (**Proposal**).
+
+        Safeguards: completing a generation for which no batch was ever
+        received returns 404 and deletes nothing, so a failed export cannot
+        empty the index. After completion, further batches for that
+        generation get 409.
+
+        Idempotent: repeating the call returns the original result.
+      parameters:
+        - $ref: "#/components/parameters/Generation"
+      responses:
+        "200":
+          description: The generation is complete and stale documents are removed.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReindexResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/search:
+    post:
+      operationId: search
+      tags: [Search]
+      summary: Ranked results (hybrid keyword and vector)
+      description: |
+        Returns ranked documents for a query, within one locale. Retrieval is
+        hybrid (BM25 and vector kNN, fused and reranked in the core). The LLM
+        is not involved, so this call works when the LLM is down. It is also
+        the keyword-search fallback used by widgets when `/v1/answer` is
+        degraded.
+
+        Results are one hit per document: the best-matching chunk supplies the
+        `snippet`.
+
+        Accepts the secret site key (from the plugin proxy, with
+        `X-End-User-IP`) or the search-only public key (from the widget, on
+        plugin-less sites).
+
+        Pagination is cursor based. Pass the previous response's
+        `next_cursor` as `cursor` to get the next page, with the same `query`,
+        `locale` and `filters`. A cursor is opaque and valid for a short time
+        (**Proposal:** 10 minutes). Ranking depth is bounded (**Proposal:**
+        100 hits per query), after which `next_cursor` is null.
+      security:
+        - siteKey: []
+        - publicKey: []
+      parameters:
+        - $ref: "#/components/parameters/EndUserIp"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchRequest"
+            examples:
+              basic:
+                $ref: "#/components/examples/SearchRequestBasic"
+      responses:
+        "200":
+          description: Ranked hits, best first. May be empty.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+              examples:
+                hits:
+                  $ref: "#/components/examples/SearchResponseHits"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/answer:
+    post:
+      operationId: answer
+      tags: [Search]
+      summary: Organised results and a cited summary, streamed
+      description: |
+        Same request as `POST /v1/search`. The response is a Server-Sent
+        Events stream (`text/event-stream`) in which the LLM groups and orders
+        the results and summarises the content of the top results, with
+        citations. The LLM never answers from its own knowledge: the summary
+        is grounded in the retrieved pages only.
+
+        **Reading the stream.** `EventSource` cannot send a POST, so the
+        widget reads the stream with `fetch` and parses the SSE framing
+        itself. Plugin proxies must pass the stream through without
+        buffering (PHP-FPM, Apache, Varnish) and must bypass page caches.
+
+        **Request differences.** `limit` is the number of hits fed to the
+        LLM and returned in `results` (default 10, maximum 20, **Proposal**).
+        `cursor` is not supported and is refused with 422. Accepts the secret
+        site key (with `X-End-User-IP`) or the search-only public key.
+
+        **Errors.** Failures detected before the stream starts (401, 403,
+        422, 429, 503) are normal HTTP responses with a Problem body. Once the
+        200 status has been sent, a failure is reported with an `error` event.
+
+        **Events.** Each event has an `event:` line and a single-line JSON
+        `data:` payload. Order on success: `results`, zero or more `group`,
+        zero or more interleaved `summary.delta` and `citation`, then `done`.
+        On failure after the stream started: `error` replaces `done`, and
+        nothing follows it. Comment lines (`: keepalive`) may appear every
+        15 seconds and must be ignored. Stream resumption (`Last-Event-ID`)
+        is not supported in v0.
+
+        | Event | Payload | Meaning |
+        | --- | --- | --- |
+        | `results` | `AnswerResultsEvent` | Always first. The ranked hits, as in `/v1/search`, plus `degraded`. Show the list immediately. |
+        | `group` | `AnswerGroupEvent` | One LLM-organised group of hits, in display order. Hits in no group follow in rank order. |
+        | `summary.delta` | `AnswerSummaryDeltaEvent` | A fragment of the summary, restricted markdown. Concatenate in order. |
+        | `citation` | `AnswerCitationEvent` | Resolves a citation marker (`[1]`) in the summary to an indexed document. May arrive after the delta that contains the marker. |
+        | `done` | `AnswerDoneEvent` | Terminal. Carries the final `degraded` flag. |
+        | `error` | `Problem` | Terminal. A Problem Details object, as in non-streaming responses. |
+
+        **Degraded mode.** When the LLM is unavailable, too slow or over
+        budget, the stream still succeeds: `results` has `degraded: true`, no
+        `group`, `summary.delta` or `citation` events follow, and `done` has
+        `degraded: true` with a `reason`. If the LLM fails after some
+        `summary.delta` events were sent, `done` has `degraded: true` and the
+        client should discard the partial summary and show the plain results.
+
+        **Rendering rules for clients.** The summary is untrusted LLM output.
+        It is restricted markdown (paragraphs, emphasis, lists and citation
+        markers; no raw HTML, no images). Clients must sanitize it anyway and
+        link only to URLs delivered in `results` or `citation` events.
+      security:
+        - siteKey: []
+        - publicKey: []
+      parameters:
+        - $ref: "#/components/parameters/EndUserIp"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchRequest"
+            examples:
+              basic:
+                $ref: "#/components/examples/SearchRequestBasic"
+      responses:
+        "200":
+          description: >-
+            An SSE stream. Sent with `Cache-Control: no-cache, no-transform`
+            and `X-Accel-Buffering: no`.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+            Cache-Control:
+              description: Always `no-cache, no-transform`.
+              schema:
+                type: string
+                const: no-cache, no-transform
+            X-Accel-Buffering:
+              description: Always `no`, asks reverse proxies not to buffer the stream.
+              schema:
+                type: string
+                const: "no"
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: >-
+                  SSE framing. The `data:` payload of each event is JSON that
+                  matches the schema named in `x-event-schemas`.
+              x-event-schemas:
+                results:
+                  $ref: "#/components/schemas/AnswerResultsEvent"
+                group:
+                  $ref: "#/components/schemas/AnswerGroupEvent"
+                summary.delta:
+                  $ref: "#/components/schemas/AnswerSummaryDeltaEvent"
+                citation:
+                  $ref: "#/components/schemas/AnswerCitationEvent"
+                done:
+                  $ref: "#/components/schemas/AnswerDoneEvent"
+                error:
+                  $ref: "#/components/schemas/Problem"
+              examples:
+                answered:
+                  summary: Successful answer with one group and one citation
+                  value: |
+                    event: results
+                    data: {"degraded":false,"hits":[{"id":"123:fr","url":"https://www.example.com/fr/billets/changer","title":"Changer un billet","snippet":"Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.","score":0.92,"type":"page","locale":"fr"}]}
+
+                    event: group
+                    data: {"position":1,"title":"Modifier une reservation","hit_ids":["123:fr"]}
+
+                    event: summary.delta
+                    data: {"text":"Vous pouvez changer votre billet jusqu'a 24 heures avant le depart [1]."}
+
+                    event: citation
+                    data: {"marker":1,"id":"123:fr","url":"https://www.example.com/fr/billets/changer","title":"Changer un billet"}
+
+                    event: done
+                    data: {"degraded":false,"reason":null}
+                degraded:
+                  summary: LLM unavailable, plain results only
+                  value: |
+                    event: results
+                    data: {"degraded":true,"hits":[{"id":"123:fr","url":"https://www.example.com/fr/billets/changer","title":"Changer un billet","snippet":"Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.","score":0.92,"type":"page","locale":"fr"}]}
+
+                    event: done
+                    data: {"degraded":true,"reason":"llm_unavailable"}
+                failed:
+                  summary: Failure after the stream started
+                  value: |
+                    event: results
+                    data: {"degraded":false,"hits":[]}
+
+                    event: error
+                    data: {"type":"urn:tink:ai-search:problem:internal-error","title":"Internal error","status":500,"detail":"The answer could not be completed.","request_id":"8f3a2c1e"}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/health:
+    get:
+      operationId: getHealth
+      tags: [Operations]
+      summary: Liveness and dependency status
+      description: |
+        For monitoring. Needs no authentication and exposes no tenant data.
+
+        Returns 200 while the core can serve searches, and 503 when it
+        cannot. The overall `status` is `ok` when every dependency is up,
+        `degraded` when only the LLM is down (search still works, answers fall
+        back to plain results), and `down` when the index is down.
+
+        Not part of the tenant-facing contract: the platform's `/ready` and
+        `/metrics` endpoints live outside `/v1` and are not described here.
+      security: []
+      responses:
+        "200":
+          description: The core is up. `status` is `ok` or `degraded`.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              examples:
+                ok:
+                  value:
+                    status: ok
+                    version: 0.1.0
+                    dependencies:
+                      index:
+                        status: up
+                        latency_ms: 4
+                      llm:
+                        status: up
+                        latency_ms: 120
+                llm-down:
+                  value:
+                    status: degraded
+                    version: 0.1.0
+                    dependencies:
+                      index:
+                        status: up
+                        latency_ms: 4
+                      llm:
+                        status: down
+        "503":
+          description: The core cannot serve searches (index down).
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              examples:
+                index-down:
+                  value:
+                    status: down
+                    version: 0.1.0
+                    dependencies:
+                      index:
+                        status: down
+                      llm:
+                        status: up
+                        latency_ms: 120
+components:
+  securitySchemes:
+    siteKey:
+      type: http
+      scheme: bearer
+      description: |
+        Secret site key, sent as `Authorization: Bearer <key>`. One per site.
+        Keep it server-side: never in a browser, a log or a URL. Required for
+        writes and for proxied search and answer calls.
+    publicKey:
+      type: apiKey
+      in: header
+      name: X-Search-Key
+      description: |
+        Search-only public key for plugin-less sites. Accepted only on
+        `POST /v1/search` and `POST /v1/answer`, and only for requests whose
+        `Origin` matches one of the site's registered domains. Safe to expose
+        in a page.
+  parameters:
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      description: |
+        Document id, `{entity_id}:{locale}`, for example `123:fr`. The `:`
+        should be percent-encoded as `%3A` in the URL (`/v1/documents/123%3Afr`).
+        The core accepts both forms and decodes the id before use.
+      schema:
+        $ref: "#/components/schemas/DocumentId"
+      examples:
+        encoded:
+          value: 123%3Afr
+          summary: Document 123 in French, `:` encoded
+    Generation:
+      name: generation
+      in: path
+      required: true
+      description: >-
+        Generation marker of the full reindex, as sent in the `documents:bulk`
+        batches. The caller chooses it; a UTC timestamp such as
+        `20261203T143000Z` or a UUID works.
+      schema:
+        $ref: "#/components/schemas/Generation"
+    EndUserIp:
+      name: X-End-User-IP
+      in: header
+      required: false
+      description: |
+        The end user's IP address, as seen by the plugin proxy. Used only for
+        per-visitor rate limiting, and honoured only with a secret site key.
+        Without it, all of the site's proxied traffic is limited as a single
+        visitor, so proxies must always send it. **Proposal** for the header
+        name.
+      schema:
+        type: string
+        examples: ["203.0.113.7", "2001:db8::7"]
+  headers:
+    RequestId:
+      description: Request identifier, echoed from the request or generated by the core.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 1
+  responses:
+    BadRequest:
+      description: The request could not be parsed (malformed JSON or encoding).
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:bad-request
+            title: Bad request
+            status: 400
+            detail: The request body is not valid JSON.
+            instance: /v1/search
+            request_id: 8f3a2c1e
+    Unauthorized:
+      description: The API key is missing, unknown or presented in the wrong place.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+        WWW-Authenticate:
+          description: Always `Bearer`.
+          schema:
+            type: string
+            const: Bearer
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:unauthorized
+            title: Unauthorized
+            status: 401
+            detail: The API key is missing or invalid.
+            instance: /v1/documents/123%3Afr
+            request_id: 8f3a2c1e
+    Forbidden:
+      description: >-
+        The key is valid but not allowed here: a public key on a write
+        endpoint, or a public key used from an origin that is not one of the
+        site's registered domains.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:forbidden
+            title: Forbidden
+            status: 403
+            detail: The public key cannot be used on this endpoint.
+            instance: /v1/documents/123%3Afr
+            request_id: 8f3a2c1e
+    NotFound:
+      description: The resource does not exist.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:not-found
+            title: Not found
+            status: 404
+            detail: No documents were received for generation 20261203T143000Z.
+            instance: /v1/reindex/20261203T143000Z:complete
+            request_id: 8f3a2c1e
+    Conflict:
+      description: The generation was already completed.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:generation-completed
+            title: Generation already completed
+            status: 409
+            detail: Generation 20261203T143000Z is complete and accepts no more batches.
+            instance: /v1/documents:bulk
+            request_id: 8f3a2c1e
+    PayloadTooLarge:
+      description: The request body exceeds the size limit.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:payload-too-large
+            title: Payload too large
+            status: 413
+            detail: The request body is over 16 MiB.
+            instance: /v1/documents:bulk
+            request_id: 8f3a2c1e
+    UnprocessableEntity:
+      description: >-
+        The request is well formed but invalid: a field fails validation, the
+        body `id` differs from the path `id`, or `access` is not `public`.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:validation-error
+            title: Validation error
+            status: 422
+            detail: One or more fields are invalid.
+            instance: /v1/documents/123%3Afr
+            request_id: 8f3a2c1e
+            errors:
+              - pointer: /locale
+                detail: Must be one of fr, en.
+    TooManyRequests:
+      description: A per-site or per-visitor rate limit was exceeded.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:rate-limited
+            title: Too many requests
+            status: 429
+            detail: Visitor rate limit exceeded.
+            instance: /v1/answer
+            request_id: 8f3a2c1e
+    ServiceUnavailable:
+      description: The index is unavailable, or the service is shedding load.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:tink:ai-search:problem:unavailable
+            title: Service unavailable
+            status: 503
+            detail: The search index is unavailable.
+            instance: /v1/search
+            request_id: 8f3a2c1e
+  schemas:
+    Locale:
+      type: string
+      enum: [fr, en]
+      description: |
+        Language of a document or a search. Two-letter language code; regional
+        variants such as `fr-CA` are sent as `fr` in v0. The set is
+        extensible: new locales are added over time, so clients must tolerate
+        values they do not know in responses.
+    DocumentType:
+      type: string
+      pattern: "^[a-z0-9_-]{1,64}$"
+      description: >-
+        Content type machine name, for example `page`, `article`, `event`.
+        Chosen by the adapter; the core treats it as an opaque filter value.
+      examples: [article]
+    DocumentId:
+      type: string
+      pattern: "^[A-Za-z0-9._~-]{1,128}:[a-z]{2}$"
+      maxLength: 131
+      description: |
+        `{entity_id}:{locale}`. `entity_id` identifies the source item in the
+        site's CMS (or a stable hash of the URL for the crawler); it is unique
+        per site, stable across updates, and contains no `:`. The suffix is
+        the document's `locale`. The pair is unique per site, so each
+        translation is its own document.
+      examples: ["123:fr", "123:en"]
+    Generation:
+      type: string
+      pattern: "^[A-Za-z0-9._-]{1,64}$"
+      examples: ["20261203T143000Z"]
+    Taxonomy:
+      type: object
+      description: |
+        Classification of a document: vocabulary machine name to the list of
+        term labels assigned in that vocabulary. Terms are opaque strings
+        matched exactly (case-sensitive) by search filters.
+      maxProperties: 20
+      propertyNames:
+        pattern: "^[a-z0-9_-]{1,64}$"
+      additionalProperties:
+        type: array
+        maxItems: 50
+        uniqueItems: true
+        items:
+          type: string
+          minLength: 1
+          maxLength: 200
+      examples:
+        - topic: [Billets, Reservations]
+          region: [Quebec]
+    Document:
+      type: object
+      description: |
+        The canonical document: one translation of one piece of public
+        content. See `docs/api/document-schema.md` for the rules per field.
+      required: [id, url, title, body, locale, type, access, updated_at]
+      additionalProperties: false
+      properties:
+        id:
+          $ref: "#/components/schemas/DocumentId"
+        url:
+          type: string
+          format: uri
+          pattern: "^https?://"
+          maxLength: 2048
+          description: >-
+            Absolute canonical public URL of this translation. It is the link
+            shown to visitors and the only kind of URL answers may cite, so it
+            must be reachable by anonymous visitors. **Proposal:** the host
+            must be one of the site's registered domains.
+        title:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Plain-text title, without markup.
+        body:
+          type: string
+          minLength: 1
+          maxLength: 200000
+          description: >-
+            Cleaned plain text of the page content: no HTML, no scripts or
+            styles, no navigation or other boilerplate.
+        locale:
+          $ref: "#/components/schemas/Locale"
+        type:
+          $ref: "#/components/schemas/DocumentType"
+        taxonomy:
+          $ref: "#/components/schemas/Taxonomy"
+        access:
+          type: string
+          enum: [public]
+          description: >-
+            Who may see this content. Only `public` (anonymous visitors) in
+            v0, and it must be sent explicitly. Any other value is refused
+            with 422. Private content is out of scope.
+        updated_at:
+          type: string
+          format: date-time
+          description: When the content last changed in the source CMS (RFC 3339).
+        metadata:
+          type: object
+          description: >-
+            Free-form adapter data (up to 16 KiB serialized). Stored with the
+            document but not searched or returned in v0. Must not contain
+            personal information.
+          additionalProperties: true
+      examples:
+        - id: "123:fr"
+          url: https://www.example.com/fr/billets/changer
+          title: Changer un billet
+          body: |-
+            Changer un billet
+
+            Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.
+          locale: fr
+          type: page
+          taxonomy:
+            topic: [Billets]
+          access: public
+          updated_at: "2026-11-20T15:04:05Z"
+          metadata:
+            nid: 123
+    DocumentReceipt:
+      type: object
+      required: [id, chunks]
+      properties:
+        id:
+          $ref: "#/components/schemas/DocumentId"
+        chunks:
+          type: integer
+          minimum: 1
+          description: Number of chunks now indexed for the document.
+    DeleteResult:
+      type: object
+      required: [deleted]
+      properties:
+        deleted:
+          type: integer
+          minimum: 0
+          description: Number of documents removed.
+    BulkRequest:
+      type: object
+      required: [generation, documents]
+      additionalProperties: false
+      properties:
+        generation:
+          $ref: "#/components/schemas/Generation"
+        documents:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: >-
+            Documents to upsert. At most 500 per batch (**Proposal**). Ids
+            must be unique within the batch.
+          items:
+            $ref: "#/components/schemas/Document"
+    BulkResult:
+      type: object
+      required: [generation, accepted, rejected]
+      properties:
+        generation:
+          $ref: "#/components/schemas/Generation"
+        accepted:
+          type: integer
+          minimum: 0
+          description: Number of documents written.
+        rejected:
+          type: array
+          description: Documents that were not written. Empty when all were accepted.
+          items:
+            type: object
+            required: [index, problem]
+            properties:
+              index:
+                type: integer
+                minimum: 0
+                description: Position of the document in the request's `documents` array.
+              id:
+                type: string
+                description: The document's `id`, when it could be read.
+              problem:
+                $ref: "#/components/schemas/Problem"
+    ReindexResult:
+      type: object
+      required: [generation, deleted]
+      properties:
+        generation:
+          $ref: "#/components/schemas/Generation"
+        deleted:
+          type: integer
+          minimum: 0
+          description: Number of stale documents removed.
+    SearchFilters:
+      type: object
+      additionalProperties: false
+      description: Optional filters. Filters of different kinds are combined with AND.
+      properties:
+        type:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          description: Keep documents whose `type` is any of these values.
+          items:
+            $ref: "#/components/schemas/DocumentType"
+        taxonomy:
+          type: object
+          minProperties: 1
+          maxProperties: 10
+          description: >-
+            Vocabulary to terms. A document must match every listed vocabulary
+            (AND), and within a vocabulary any listed term (OR).
+          propertyNames:
+            pattern: "^[a-z0-9_-]{1,64}$"
+          additionalProperties:
+            type: array
+            minItems: 1
+            maxItems: 20
+            items:
+              type: string
+              minLength: 1
+              maxLength: 200
+    SearchRequest:
+      type: object
+      required: [query, locale]
+      additionalProperties: false
+      properties:
+        query:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: The visitor's query text (**Proposal** for the length limit).
+        locale:
+          $ref: "#/components/schemas/Locale"
+        filters:
+          $ref: "#/components/schemas/SearchFilters"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 10
+          description: >-
+            Maximum hits per page. For `/v1/answer`, the number of hits given
+            to the LLM and returned (maximum 20).
+        cursor:
+          type: string
+          maxLength: 1024
+          description: >-
+            Opaque cursor from a previous response's `next_cursor`. Not
+            supported by `/v1/answer`.
+    Hit:
+      type: object
+      required: [id, url, title, snippet, score, type, locale]
+      properties:
+        id:
+          $ref: "#/components/schemas/DocumentId"
+        url:
+          type: string
+          format: uri
+          description: Canonical public URL of the document.
+        title:
+          type: string
+        snippet:
+          type: string
+          description: >-
+            Plain-text excerpt of the best-matching chunk, up to about 300
+            characters. Never contains markup.
+        score:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: >-
+            Relevance after reranking, normalised to 0..1 within one response.
+            Use it for display thresholds at most; it is not comparable
+            across queries.
+        type:
+          $ref: "#/components/schemas/DocumentType"
+        locale:
+          $ref: "#/components/schemas/Locale"
+    SearchResponse:
+      type: object
+      required: [hits, next_cursor]
+      properties:
+        hits:
+          type: array
+          items:
+            $ref: "#/components/schemas/Hit"
+        next_cursor:
+          type: [string, "null"]
+          description: Cursor for the next page, or null when there are no more hits.
+    AnswerResultsEvent:
+      type: object
+      description: Payload of the `results` event.
+      required: [degraded, hits]
+      properties:
+        degraded:
+          type: boolean
+          description: >-
+            True when the core already knows the LLM cannot be used for this
+            request. No `group`, `summary.delta` or `citation` events follow.
+        hits:
+          type: array
+          items:
+            $ref: "#/components/schemas/Hit"
+    AnswerGroupEvent:
+      type: object
+      description: Payload of the `group` event.
+      required: [position, title, hit_ids]
+      properties:
+        position:
+          type: integer
+          minimum: 1
+          description: Display order of the group, starting at 1.
+        title:
+          type: string
+          description: Plain-text group heading, in the request's locale.
+        hit_ids:
+          type: array
+          description: >-
+            Ids of hits from the `results` event, in display order. Ids not
+            present in `results` must be ignored.
+          items:
+            $ref: "#/components/schemas/DocumentId"
+    AnswerSummaryDeltaEvent:
+      type: object
+      description: Payload of the `summary.delta` event.
+      required: [text]
+      properties:
+        text:
+          type: string
+          description: >-
+            Next fragment of the summary, restricted markdown. Fragments may
+            split words and markers; concatenate before rendering.
+    AnswerCitationEvent:
+      type: object
+      description: Payload of the `citation` event.
+      required: [marker, id, url, title]
+      properties:
+        marker:
+          type: integer
+          minimum: 1
+          description: Number of the citation marker, as in `[1]` in the summary.
+        id:
+          $ref: "#/components/schemas/DocumentId"
+        url:
+          type: string
+          format: uri
+          description: URL of a document in the site's index, present in `results`.
+        title:
+          type: string
+    AnswerDoneEvent:
+      type: object
+      description: Payload of the `done` event.
+      required: [degraded, reason]
+      properties:
+        degraded:
+          type: boolean
+          description: >-
+            True when the summary is missing or incomplete because the LLM was
+            unavailable, too slow or over budget. The plain results are still
+            valid.
+        reason:
+          type: [string, "null"]
+          enum: [llm_unavailable, llm_timeout, budget_exceeded, null]
+          description: Why the answer is degraded; null when it is not.
+    Health:
+      type: object
+      required: [status, version, dependencies]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, down]
+        version:
+          type: string
+          description: Version of the running core.
+        dependencies:
+          type: object
+          required: [index, llm]
+          properties:
+            index:
+              $ref: "#/components/schemas/DependencyStatus"
+            llm:
+              $ref: "#/components/schemas/DependencyStatus"
+    DependencyStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [up, down]
+        latency_ms:
+          type: integer
+          minimum: 0
+          description: Duration of the last check. Absent when the dependency is down.
+    Problem:
+      type: object
+      description: |
+        Problem Details for HTTP APIs (RFC 9457), served as
+        `application/problem+json`. Same shape on every endpoint, and as the
+        data of the `error` SSE event.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri
+          description: >-
+            URN identifying the problem type, `urn:tink:ai-search:problem:<slug>`.
+            Slugs: `bad-request`, `unauthorized`, `forbidden`, `not-found`,
+            `generation-completed`, `payload-too-large`, `validation-error`,
+            `rate-limited`, `unavailable`, `internal-error`.
+        title:
+          type: string
+          description: Short, human-readable summary, the same for every occurrence of the type.
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+          description: HTTP status code.
+        detail:
+          type: string
+          description: Explanation specific to this occurrence. Never contains secrets or personal information.
+        instance:
+          type: string
+          description: Path of the request that failed.
+        request_id:
+          type: string
+          description: Value of `X-Request-Id` for this request, for log correlation.
+        errors:
+          type: array
+          description: Field-level validation failures, present on `validation-error`.
+          items:
+            type: object
+            required: [pointer, detail]
+            properties:
+              pointer:
+                type: string
+                description: JSON Pointer (RFC 6901) to the invalid field in the request body.
+              detail:
+                type: string
+      additionalProperties: true
+  examples:
+    DocumentArticle:
+      summary: A French page
+      value:
+        id: "123:fr"
+        url: https://www.example.com/fr/billets/changer
+        title: Changer un billet
+        body: |-
+          Changer un billet
+
+          Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.
+        locale: fr
+        type: page
+        taxonomy:
+          topic: [Billets]
+        access: public
+        updated_at: "2026-11-20T15:04:05Z"
+        metadata:
+          nid: 123
+    BulkBatch:
+      summary: One batch of a full reindex
+      value:
+        generation: 20261203T143000Z
+        documents:
+          - id: "123:fr"
+            url: https://www.example.com/fr/billets/changer
+            title: Changer un billet
+            body: Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.
+            locale: fr
+            type: page
+            access: public
+            updated_at: "2026-11-20T15:04:05Z"
+          - id: "123:en"
+            url: https://www.example.com/en/tickets/change
+            title: Change a ticket
+            body: You can change your ticket up to 24 hours before departure.
+            locale: en
+            type: page
+            access: public
+            updated_at: "2026-11-20T15:04:05Z"
+    SearchRequestBasic:
+      summary: French query filtered by type
+      value:
+        query: changer mon billet
+        locale: fr
+        filters:
+          type: [page]
+        limit: 10
+    SearchResponseHits:
+      summary: One hit, no further pages
+      value:
+        hits:
+          - id: "123:fr"
+            url: https://www.example.com/fr/billets/changer
+            title: Changer un billet
+            snippet: Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.
+            score: 0.92
+            type: page
+            locale: fr
+        next_cursor: null
