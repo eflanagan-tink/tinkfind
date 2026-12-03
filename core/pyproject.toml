@@ -19,6 +19,8 @@ dependencies = [
   "httpx==0.29.0",
   "typer==0.29.3",
   "prometheus-client==0.26.0",
+  "selectolax==1.0.2",  # HTML parsing for the crawler (Lexbor, no dependencies)
+  "defusedxml==0.7.1",  # sitemap XML from untrusted sites
 ]
 
 [project.optional-dependencies]

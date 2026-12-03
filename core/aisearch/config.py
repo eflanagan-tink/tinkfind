@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     rate_limiter: str = "memory"
     source_connector: str = "sitemap"
 
+    # Sitemap crawler (the "sitemap" source connector; the crawl CLI takes the same as options).
+    crawler_base_url: str | None = None
+    crawler_allowed_hosts: str = ""  # comma-separated, besides the base URL's host
+    crawler_max_pages: int = 5000
+    crawler_concurrency: int = 4
+    crawler_delay_seconds: float = 0.5
+
     # Elasticsearch (used by the elasticsearch index backend).
     elasticsearch_url: str = "http://127.0.0.1:9200"
     elasticsearch_username: str | None = None
