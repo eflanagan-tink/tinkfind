@@ -112,3 +112,21 @@ Collected from the open points and `TBD`s of all documents, deduplicated, after 
 8. Handoff clients who self-host: packaged QA build, not a pipeline promotion (hosting 7.2).
 9. Reconcile with a dedicated Tink AI standard if one exists; none was found (governance 11).
 10. Review OpenAPI v0 with one Drupal and one WordPress developer (plan, next steps).
+
+## Phase 1 status (2026-12-03)
+
+Built on `master`: core service (`core/`), Claude provider behind the LLM interface, sitemap crawler, `<ai-search>` widget (`widget/`), eval harness (`core/aisearch/evals`), Grafana dashboard and alert rules (`ops/`). Reviewed with `/simplify` and `/code-review high --fix`.
+
+Phase 1 exit is **not** met yet:
+
+- No eval run on real content: the eval set needs 50+ FR/EN queries written from the owner's local VIA Rail instance.
+- Stand-in embedder and reranker until the owner approves the bge-m3 / bge-reranker-v2-m3 downloads; relevance numbers are not representative, and kNN has no similarity floor yet.
+- No paid Claude run yet (`ANTHROPIC_API_KEY` not set); answer quality, latency and cost are unmeasured.
+- Widget not checked in a real browser or with a screen reader (WCAG 2.2 AA); dashboard and alert rules not loaded into Grafana/Prometheus (`promtool check rules`).
+- Security review of prompt injection and unsafe widget output (Phase 1 exit criterion) not done.
+
+Known defects left open by the code review (each needs a design choice):
+
+- Tokens spent on an answer that times out or whose client disconnects are not counted against the daily budget or the cost metric (`core/aisearch/llm/claude.py`).
+- Two overlapping writes of the same document id can leave stale chunks searchable (`core/aisearch/backends/elasticsearch.py`).
+- Unhandled 500s reach the browser without CORS headers, so the widget cannot read them (`core/aisearch/api/problems.py`).
