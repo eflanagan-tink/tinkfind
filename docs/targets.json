@@ -1,0 +1,31 @@
+{
+  "status": "proposal",
+  "note": "Not agreed. Values are the 'Suggested starting point' column of docs/targets.md, a QA proposal until the team sets targets. Edit this file when they do, and update the Target columns in docs/targets.md.",
+  "source": "docs/targets.md",
+  "hard_rules": {
+    "citations_outside_retrieved": 0,
+    "request_errors": 0
+  },
+  "locales": {
+    "fr": {
+      "recall_at_5": {"min": 0.80, "status": "proposal"},
+      "mrr_at_10": {"min": 0.60, "status": "proposal"},
+      "citation_accuracy": {"min": 0.95, "status": "proposal"},
+      "refusal_correctness": {"min": 0.90, "status": "proposal"},
+      "search_p95_seconds": {"max": 1.0, "status": "proposal"},
+      "answer_first_token_p95_seconds": {"max": 3.0, "status": "proposal"},
+      "answer_total_p95_seconds": {"max": 12.0, "status": "proposal"},
+      "cost_per_answer_usd": {"max": null, "status": "not set", "note": "Proposal is a ceiling of 2x the median measured in the LLM ADR; no median exists yet."}
+    },
+    "en": {
+      "recall_at_5": {"min": 0.85, "status": "proposal"},
+      "mrr_at_10": {"min": 0.65, "status": "proposal"},
+      "citation_accuracy": {"min": 0.95, "status": "proposal"},
+      "refusal_correctness": {"min": 0.90, "status": "proposal"},
+      "search_p95_seconds": {"max": 1.0, "status": "proposal"},
+      "answer_first_token_p95_seconds": {"max": 3.0, "status": "proposal"},
+      "answer_total_p95_seconds": {"max": 12.0, "status": "proposal"},
+      "cost_per_answer_usd": {"max": null, "status": "not set", "note": "Proposal is a ceiling of 2x the median measured in the LLM ADR; no median exists yet."}
+    }
+  }
+}

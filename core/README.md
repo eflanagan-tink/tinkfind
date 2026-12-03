@@ -252,7 +252,7 @@ Tests drive the real ASGI app through `httpx.AsyncClient` with an in-memory SQLi
 Elasticsearch: `tests/memory_index.py` is a small in-memory index backend. `tests/test_elasticsearch_integration.py`
 (marked `integration`) tests the real backend and upsert-to-search against the local Elasticsearch, using throwaway
 `zz-test-<random>` indexes it deletes afterwards; it skips itself when Elasticsearch is not reachable
-(`pytest -m "not integration"` leaves it out).
+(`pytest -m "not integration"` leaves it out). The eval harness has its own self-tests (`tests/test_evals_*.py`): metric units, an in-process run on synthetic documents, and one run against the local Elasticsearch.
 
 ## Layout
 
@@ -283,6 +283,7 @@ aisearch/
   cli.py            admin CLI and the `crawl` command
   connectors/       sitemap crawler: sitemap.py (SourceConnector), fetch.py, robots.py, push.py (core client)
   extract/          HTML to canonical document: html.py, urls.py, dates.py
+  evals/            eval harness, `python -m aisearch.evals` (black-box over HTTP; see ../eval/README.md)
 ```
 
 ## Ingestion and search
