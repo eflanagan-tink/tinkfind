@@ -91,7 +91,9 @@ class RobotsRules:
         if agents:
             groups.append((agents, rules, delay))
 
-        named = [g for g in groups if any(a != "*" and a in token for a in g[0])]
+        # RFC 9309: the group's product token equals ours (case-insensitive), not a substring of
+        # it ("ai" or "crawler" must not pick a group); a "/version" suffix is tolerated.
+        named = [g for g in groups if any(_product_token(a) == token for a in g[0])]
         chosen = named or [g for g in groups if "*" in g[0]]
         parsed = cls(sitemaps=sitemaps)
         for _, group_rules, group_delay in chosen:
@@ -114,6 +116,10 @@ class RobotsRules:
         return best is None or best.allow
 
 
+def _product_token(agent: str) -> str:
+    return agent.split("/", 1)[0].strip().lower()
+
+
 def _compile(path: str) -> re.Pattern[str]:
     anchored = path.endswith("$")
     body = path[:-1] if anchored else path
@@ -131,7 +137,7 @@ def x_robots_blocks(values: list[str], agent_name: str = AGENT_NAME) -> bool:
         scope, sep, rest = value.partition(":")
         scope = scope.strip().lower()
         if sep and scope not in _KNOWN_DIRECTIVES:
-            if not scope or (scope != "*" and scope not in agent_name.lower()):
+            if not scope or (scope != "*" and _product_token(scope) != agent_name.lower()):
                 continue
             directives = rest
         else:

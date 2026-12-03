@@ -74,8 +74,10 @@ async def retrieve(services: Services, site: SiteRef, query: RetrievalQuery) -> 
     async def keyword() -> list[Passage]:
         return await index.bm25_search(site, leg_query)
 
+    has_words = re.search(r"\w", query.text) is not None
+
     async def vector() -> list[Passage]:
-        if not re.search(r"\w", query.text):  # nothing to embed: only BM25 can say "no match"
+        if not has_words:  # nothing to embed: only BM25 can say "no match"
             return []
 
         async def embed() -> list[float]:
@@ -93,7 +95,8 @@ async def retrieve(services: Services, site: SiteRef, query: RetrievalQuery) -> 
             failures.append(leg)
         else:
             rankings.append(leg)
-    if len(failures) == len(legs):
+    legs_run = len(legs) if has_words else 1  # a skipped kNN leg is not a successful one
+    if len(failures) >= legs_run:
         raise failures[0]
 
     fused = fuse_rrf(rankings)

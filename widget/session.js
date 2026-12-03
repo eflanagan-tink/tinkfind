@@ -240,9 +240,18 @@ export function createSession(getConfig, { onChange, onEvent = () => {} }) {
       }
     },
 
+    /**
+     * Abort the in-flight requests and settle the state they would have
+     * settled, so nothing stays "loading" (the aborted handlers return early).
+     */
     cancel() {
       slot.cancel();
       moreSlot.cancel();
+      const patch = {};
+      if (state.loadingMore) patch.loadingMore = false;
+      if (state.status === 'loading') patch.status = 'idle';
+      if (state.answer.phase === 'streaming') patch.answer = interruptAnswer(state.answer);
+      if (Object.keys(patch).length) set(patch);
     },
   };
 }

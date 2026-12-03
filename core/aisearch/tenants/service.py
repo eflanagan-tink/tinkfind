@@ -120,7 +120,10 @@ class TenantService:
     ) -> Tenant:
         tenant = self.get_tenant(ref)
         if name is not None:
-            tenant.name = name.strip()
+            name = name.strip()
+            if not name:
+                raise _validation("/name", "Must not be empty.")
+            tenant.name = name
         if allowed_domains is not None:
             tenant.allowed_domains = self._domains(allowed_domains)
         if locales is not None:
@@ -148,7 +151,10 @@ class TenantService:
         for key in tenant.keys:
             if key.kind == kind and key.id != issued.key_id and key.is_active(now):
                 if grace_seconds > 0:
-                    key.expires_at = now + timedelta(seconds=grace_seconds)
+                    # Never extend a key that is already due to expire sooner (an earlier grace).
+                    retire_at = now + timedelta(seconds=grace_seconds)
+                    if key.expires_at is None or key.expires_at > retire_at:
+                        key.expires_at = retire_at
                 else:
                     key.revoked_at = now
         self.session.flush()

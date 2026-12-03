@@ -57,7 +57,7 @@ from aisearch.models import (
     SiteRef,
 )
 from aisearch.redaction import redact_query
-from aisearch.searching import collapse_to_hits
+from aisearch.searching import CHUNK_DEPTH, collapse_to_hits
 from aisearch.services import Services
 
 log = get_logger(__name__)
@@ -92,10 +92,12 @@ async def prepare_answer(
 ) -> PreparedAnswer:
     site = principal.site
     filters = body.filters
+    # ``limit`` of a retrieval counts passages, not documents: ask as deep as /v1/search does, so
+    # ``body.limit`` documents survive the collapse and the ranking matches /v1/search.
     query = RetrievalQuery(
         text=body.query,
         locale=body.locale,
-        limit=body.limit,
+        limit=CHUNK_DEPTH,
         types=tuple(filters.type or ()) if filters else (),
         taxonomy=dict(filters.taxonomy or {}) if filters else {},
     )
