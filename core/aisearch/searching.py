@@ -146,6 +146,8 @@ async def search(
     # Ranking is recomputed per page (stateless cursor), always at full depth so the scores,
     # normalised against the best hit, stay the same from page to page.
     hits = collapse_to_hits(passages, request.query)[:MAX_HITS]
+    if not request.cursor:  # a "show more" page is not a new query
+        services.metrics.record_query("search", request.locale, len(hits))
     end = offset + request.limit
     next_cursor = encode_cursor(site, request, end, now=moment) if end < len(hits) else None
     return SearchResponse(hits=hits[offset:end], next_cursor=next_cursor)

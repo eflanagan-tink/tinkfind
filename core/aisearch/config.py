@@ -6,6 +6,7 @@ file shared with docker compose and ``.env`` is an optional local override.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import SecretStr
@@ -84,6 +85,9 @@ class Settings(BaseSettings):
     llm_output_usd_per_mtok: float = 20.0
     llm_cache_read_usd_per_mtok: float = 0.20
     llm_cache_write_usd_per_mtok: float = 5.0
+
+    # The widget's ES modules, served at /widget/. Unset: the repo's widget/ directory.
+    widget_dir: Path | None = None
 
     # Health probes give up after this long so /v1/health itself stays fast.
     health_timeout_seconds: float = 2.0

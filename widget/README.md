@@ -6,7 +6,7 @@ Contract: `docs/api/openapi.yaml` (`POST /v1/search`, `POST /v1/answer` as SSE).
 
 ## Embed
 
-Serve the `widget/` files as static assets (keep the module files together: `ai-search.js` imports its siblings), then:
+Serve the `widget/` files as static assets (keep the module files together: `ai-search.js` imports its siblings; the core does this itself at `/widget/`, see `core/README.md`), then:
 
 ```html
 <script type="module" src="/path/to/widget/ai-search.js"></script>

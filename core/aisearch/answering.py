@@ -152,6 +152,7 @@ async def prepare_answer(
         raise UnavailableError("Search is temporarily unavailable.") from exc
 
     hits = passages_to_hits(retrieved, body.limit)
+    services.metrics.record_query("answer", body.locale, len(hits))
     hit_ids = {hit.id for hit in hits}
     passages = [p for p in retrieved if p.document_id in hit_ids]
 
