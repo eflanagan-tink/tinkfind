@@ -36,7 +36,16 @@ The final pick is confirmed by **recall@5 per language on the Phase 0 eval set**
 
 **Reranker.** A self-hosted cross-encoder (for example bge-reranker-v2-m3), also gated on the eval set: it ships only if the gain in recall@5 or ranking quality justifies its latency (p95 budget set in Phase 0).
 
-**Data residency.** Index, embedding and rerank models all run on Tink hosting. No content or queries go to third-party embedding or rerank APIs.
+**Interim stand-ins (development).** Decided by the project owner, 2026-12-03. Model downloads are not approved yet, so development runs behind the same interfaces on stand-ins that need no download:
+
+| Interface | Interim implementation | Target, once the owner approves the download |
+| --- | --- | --- |
+| Embedder | Deterministic feature-hashing of word and character n-grams into 1,024 dimensions | bge-m3 |
+| Reranker | No-op, or a lexical stand-in | bge-reranker-v2-m3 |
+
+The dimension matches the target, so the index mapping does not change at the swap, but the vectors are not comparable: switching is a re-embed into a new index and an alias switch (the model-change process above). Eval results with the stand-ins are not representative and cannot confirm or reject bge-m3 versus multilingual-e5-large; that comparison waits for the real models.
+
+**Data residency.** Index, embedding and rerank models all run on Tink hosting (or, in development, locally). No content or queries go to third-party embedding or rerank APIs. The LLM is a separate matter, see ADR-0004.
 
 ## Consequences
 

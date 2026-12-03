@@ -8,9 +8,9 @@ Target size for v0: **50+ queries, at least 20 per language**, including refusal
 
 ## Status
 
-The VIA Rail search logs are **not available yet**. `queries.jsonl` holds only four rows marked `"example": true`. They show the format. Their queries are placeholders prefixed `EXAMPLE`, their URLs use `example.invalid`, and none is collected data. Example rows are excluded from every metric and the schema rejects an example row that claims a real `Q-` id.
+No VIA Rail search logs are available, and for now none are needed (project owner, 2026-12-03). The project owner provides a local instance of the VIA Rail site, and the eval set is built from that instance's content: queries are written from the content (`source: synthetic`) and reviewed and approved by the project owner. `queries.jsonl` holds only four rows marked `"example": true`. They show the format. Their queries are placeholders prefixed `EXAMPLE`, their URLs use `example.invalid`, and none is collected data. Example rows are excluded from every metric and the schema rejects an example row that claims a real `Q-` id.
 
-Do not add a query, URL or id that was not taken from the real logs and the real index.
+Do not add a query, URL or id that was not written from the local instance's content (or, later, taken from real logs) and checked against its index.
 
 ## Files
 
@@ -37,11 +37,23 @@ Validate before committing, for example `check-jsonschema --schemafile eval/quer
 | `index_snapshot` | real rows | Crawl or index snapshot the labels were made against. |
 | `notes`, `example` | no | Free text; `example: true` for format samples. |
 
-Synthetic rows are allowed for refusal and prompt-injection probes, but real log queries must be the large majority. Report the real/synthetic split with every run.
+While no logs exist, most rows are `synthetic`: written from the instance's content and approved by the project owner, who is the reviewer of record. This changes the "real queries" intent of the plan's checklist item, so report the split with every run. If logs become available later, real log queries replace synthetic ones as the large majority (see the later section below).
 
-## Collecting queries from the logs
+## Collecting queries (current method: from the local instance)
 
-Prerequisite: the VIA Rail agreement to use their search logs (Phase 0 deliverable) is in place. Without it, no log leaves VIA Rail's environment.
+Decided by the project owner, 2026-12-03. No search logs are used for now.
+
+1. The project owner provides a local instance of the VIA Rail site. The index snapshot (`index_snapshot`) is a crawl of that instance.
+2. Write queries from the instance's content, in FR and EN, covering the same spread as in step 6 of the log method below (intent, typos, short and long, refusal rows). Use `source: synthetic`.
+3. Queries contain no personal data: write them from the content, never from a real person's details. A reviewer still checks each one against the PII list in the log method.
+4. The project owner reviews and approves the set and is recorded as `reviewed_by` and `signed_off_by` while there is one admin (see `docs/governance.md` section 2). A second person signs off when one is named.
+5. Label expected documents against the snapshot as described under Labelling.
+
+Results on a set written from content are an interim measure and are not representative of real visitor traffic.
+
+## Collecting queries from search logs (later step, only if logs become available)
+
+Prerequisite: the VIA Rail agreement to use their search logs is in place (the plan's checklist item; the local instance replaces it for development only). Without it, no log leaves VIA Rail's environment.
 
 1. **Request** the logs: search terms and locale only. Ask for no IP, user agent, session or user id, cookie, or referrer. Pick a window of at least 90 days, to get seasonal queries.
 2. **Hold the raw export** only in an access-restricted location on Tink hosting (Law 25 / PIPEDA data residency). The raw export is never committed, never pasted into a prompt, an LLM tool or a ticket.
@@ -111,7 +123,7 @@ Not implemented in Phase 0. The Phase 1 plan:
 
 ## Open points
 
-- Name the privacy lead who signs off the PII review.
-- Confirm the log window and the export format with VIA Rail.
+- Name the privacy lead who signs off the PII review (only needed once logs are used).
+- Confirm the log window and the export format with VIA Rail (only if logs become available).
 - Decide whether refusal rows are partly synthetic and how many.
 - Targets are `TBD (team)`; see `docs/targets.md`.
