@@ -41,7 +41,9 @@ async def tenant_store_status(services: Services, deadline_seconds: float) -> De
             await asyncio.to_thread(ping)
     except Exception as exc:
         log.warning("health_probe_failed", dependency="tenant_store", error_type=type(exc).__name__)
+        services.metrics.set_dependency("tenant_store", False)
         return DependencyStatus(status="down")
+    services.metrics.set_dependency("tenant_store", True)
     return DependencyStatus(status="up", latency_ms=round((time.perf_counter() - started) * 1000))
 
 
@@ -53,6 +55,8 @@ async def check_health(services: Services) -> Health:
         probe("index", services.index.health, timeout),
         probe("llm", services.llm.health, timeout),
     )
+    services.metrics.set_dependency("index", index.status == "up")
+    services.metrics.set_dependency("llm", llm.status == "up")
     status: Literal["ok", "degraded", "down"] = "ok"
     if index.status == "down":
         status = "down"

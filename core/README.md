@@ -61,6 +61,7 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `LLM_DAILY_TOKEN_BUDGET_PER_SITE` | `0` (unlimited) | In memory, per process. Over it: degraded (`budget_exceeded`) |
 | `LLM_INPUT_USD_PER_MTOK`, `LLM_OUTPUT_USD_PER_MTOK`, `LLM_CACHE_READ_USD_PER_MTOK`, `LLM_CACHE_WRITE_USD_PER_MTOK` | `4`, `20`, `0.20`, `5` | Rates for the cost metric (Opus 5.5 list prices) |
 | `CRAWLER_BASE_URL`, `CRAWLER_ALLOWED_HOSTS`, `CRAWLER_MAX_PAGES`, `CRAWLER_CONCURRENCY`, `CRAWLER_DELAY_SECONDS` | unset, none, `5000`, `4`, `0.5` | Only for building the `sitemap` connector through the registry; the `crawl` command takes options instead |
+| `WIDGET_DIR` | the repo's `widget/` | Where the `<ai-search>` modules are served from (see [Widget and demo page](#widget-and-demo-page)) |
 | `LOG_LEVEL` | `INFO` | JSON logs on stdout |
 
 ## Run
@@ -77,6 +78,7 @@ public-key calls is an open platform point (docs/README.md, Platform 4); do not 
 without settling it. In `local`, interactive docs are at `/docs`.
 
 Platform endpoints outside `/v1`: `/health` (liveness with all dependencies), `/ready`, `/metrics` (Prometheus).
+The core also serves the widget at `/widget/` and, in `local` only, a demo page at `/demo/{site_slug}`.
 
 ## Create a tenant
 
@@ -105,6 +107,51 @@ goes in `X-Search-Key`, works on `/v1/search` and `/v1/answer` only, and only fr
 on the site's domains. `*.example.com` matches subdomains only; register the bare domain too.
 
 Outside `APP_ENV=local` the tables are not created at startup: run `python -m aisearch.cli init-db` once.
+
+## Widget and demo page
+
+**`/widget/`** serves the `<ai-search>` ES modules read-only from `WIDGET_DIR` (default: the repo's `widget/`), so a
+plugin-less site loads the widget from the core: `<script type="module" src="https://search.example.com/widget/ai-search.js">`.
+Only `*.js` files directly in that directory are served: not `test/`, `demo/`, the README or `package.json`; names
+with `..`, separators or a leading dot are 404, there is no directory listing, and a symlink out of the directory is
+not followed. Content type is `text/javascript`.
+
+- **Caching:** the modules import each other by relative path, so file names cannot carry a hash. `/widget/<file>` is
+  `max-age=300, must-revalidate` with an `ETag` (304 on a match). `/widget/<version>/<file>`, where `<version>` is the
+  `version` in `widget/package.json` (a different one is 404), is `immutable` for a year, and the relative imports stay
+  under the same prefix. Embed the versioned URL in production and bump the version to release.
+- **CORS:** the `Origin` is echoed when its host is a registered domain of any enabled site (cached for a minute),
+  otherwise no `Access-Control-Allow-Origin`: the browser refuses the module. No credentials. Public-key calls to
+  `/v1/search` and `/v1/answer` keep their own rule (`X-Search-Key` responses echo the Origin; the domain check on the
+  key is the access control).
+
+**`/demo/{site_slug}`** exists only with `APP_ENV=local` (404 elsewhere; the route is not registered). It is a
+plugin-less page: the widget from `/widget/ai-search.js`, `endpoint="/v1"` on the same origin, so search and answer go
+out with `X-Search-Key` and the browser's `Origin`. The core never puts a key in the page. You give it the site's public
+key (`aipk_...`, printed once by `tenant create --public-key`) in one of two ways:
+
+- the **URL fragment**: `http://127.0.0.1:8000/demo/<slug>#public-key=aipk_...`. A fragment is never sent to a server, so
+  it reaches no log and no `Referer`. The page saves it to `localStorage` and clears the fragment from the address bar;
+- **`localStorage`** (`aisearch.public-key.<slug>`), filled by the above or by the form the page shows when it has no key.
+
+A query-string parameter is deliberately not supported: it would reach the server and the logs. "Forget the key" clears
+`localStorage`. The page has a strict CSP (the one inline script is allowed by hash) and escapes the site name.
+
+The key only works from a registered domain, and the demo's origin is `localhost` or `127.0.0.1`, so register both on the
+demo site (the option replaces the list, so repeat the existing domains):
+
+```bash
+.venv/bin/python -m aisearch.cli tenant create "Demo" -d localhost -d 127.0.0.1 --public-key
+.venv/bin/python -m aisearch.cli tenant update demo -d demo.example.com -d localhost -d 127.0.0.1   # an existing site
+.venv/bin/uvicorn aisearch.app:create_app --factory --no-proxy-headers --port 8000
+# index something (crawl, or PUT /v1/documents), then open
+#   http://127.0.0.1:8000/demo/demo#public-key=aipk_...
+```
+
+Use the same host in the address bar and in the domains (`localhost` and `127.0.0.1` are different origins). The page
+warns when the host it was opened on is not registered. Answers need `LLM_PROVIDER=claude` and credentials; without them
+the widget shows plain results and the "plain results" note. Not verified in a browser from this repository's tests:
+the pages are tested over HTTP, and the inline script is syntax-checked, but a person should open it once.
 
 ## Crawler
 
@@ -156,6 +203,43 @@ What it does and honours:
 
 The crawler tests run against a fixture site and a fake core served on 127.0.0.1; nothing else is fetched.
 
+## Observability
+
+`GET /metrics` (Prometheus text) exports, all with bounded labels (docs/hosting.md section 8.3):
+
+| Metric | Labels | Use |
+| --- | --- | --- |
+| `aisearch_http_requests_total` | `method`, `route` (template), `status` | Request rate; **error rate by route** is the `5..` share of the same route |
+| `aisearch_http_request_duration_seconds` | `method`, `route` | Latency p50/p95/p99 (an answer stream counts until it ends) |
+| `aisearch_answers_total` | `degraded_reason` (`none`, the governance enum, `error`, `disconnected`) | **Degraded answers by reason** |
+| `aisearch_answer_first_token_seconds` | none | Time to first token |
+| `aisearch_llm_tokens_total` | `tenant`, `kind` | Tokens by site (the documented bounded `tenant` exception) |
+| `aisearch_llm_cost_usd_total` | `tenant` | Estimated cost by site |
+| `aisearch_search_queries_total` | `endpoint` (`search`, `answer`), `locale`, `outcome` (`results`, `no_result`) | **No-result rate**; first page of a search only |
+| `aisearch_dependency_up` | `dependency` (`index`, `llm`, `tenant_store`) | Dependency health, probed at every scrape and health call |
+
+No-result rate is by locale, not by site: `tenant` is allowed on the token and cost series only. Not exported yet:
+per-dependency latency, breaker state, rate-limit 429 by scope (the 429 count by route is in the request counter),
+ingest queue depth, Elasticsearch heap and disk (need an Elasticsearch exporter). Search-side degraded reasons
+(`rerank_unavailable`, `vector_unavailable`) are not emitted by the core yet.
+
+Deliverables, in [`../ops/`](../ops):
+
+- `grafana/aisearch-dashboard.json`: import in Grafana and choose the Prometheus-compatible data source in the
+  `Prometheus` variable. Latency p50 and p95 per route, request and error rate, tokens and cost per site, cost burn
+  against the alert line, degraded answers by reason, no-result rate, first token, dependency state.
+- `alerts/aisearch-rules.yml`: Prometheus rule groups (recording rules for cost, then alerts): cost burn at 2x the 7-day
+  average hourly burn over 1 hour (per site and total, with a floor and a history guard, see the comments), 5xx rate per
+  route, search p95 over 1 s, answer p95 over 12 s, first token p95 over 3 s, Elasticsearch down, tenant store down,
+  metrics absent, LLM unavailable for 15 minutes, degraded share over 20%. Latency thresholds are the `docs/targets.md`
+  starting points (the team has not set targets); the cost floors are placeholders to set from real traffic. Load it with
+  `rule_files:` in Prometheus; for Grafana-managed alerts, import it through Grafana's rule provisioning.
+  Routing to on-call is configured outside this file (incident-standards).
+
+`tests/test_observability_assets.py` parses both files and checks that every metric and label they use is exported.
+Neither Grafana nor `promtool` is available in this repository's environment, so neither file has been loaded into the real
+tools: run `promtool check rules ops/alerts/aisearch-rules.yml` and import the dashboard in INT before relying on them.
+
 ## Tests and lint
 
 ```bash
@@ -182,7 +266,7 @@ aisearch/
   services.py       wired components of a running app
   auth.py           key scopes, Origin check, Principal
   errors.py         AppError family -> problem+json
-  api/              routers (v1/, admin.py, platform.py), deps, schemas, problems, sse, middleware
+  api/              routers (v1/, admin.py, platform.py, widget.py, demo.py), deps, schemas, problems, sse, middleware
   tenants/          tenant and key tables, key hashing, TenantService, domains
   ratelimit/        in-memory limiter, visitor identity, per-endpoint policy
   llm/              stub.py, claude.py (Claude provider), prompt.py (versioned prompt),

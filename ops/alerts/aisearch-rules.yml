@@ -1,0 +1,192 @@
+# Prometheus-style rules for the AI Search core (docs/hosting.md section 8.5, docs/governance.md
+# section 10). Metrics are the ones the core exports at /metrics (core/aisearch/metrics.py).
+#
+# - Routing: each alert goes through the documented on-call path (incident-standards), never Grafana
+#   OnCall. Where alert rules live at Tink is not documented (governance.md open point 8): this file
+#   loads as is in Prometheus and in Grafana-managed rules through a provisioning import.
+# - Payloads carry the route, tenant slug and numbers only: no query text, no visitor data.
+# - Thresholds marked "proposal" come from docs/targets.md starting points, which the team has not
+#   set yet. Change them there first, then here.
+# - Not covered, no metric yet: ingest queue depth, snapshots, Elasticsearch heap and disk (need an
+#   Elasticsearch exporter), per-dependency latency, breaker state, drift check.
+
+groups:
+  - name: aisearch-recording
+    interval: 1m
+    rules:
+      # Cost in the trailing hour, per site and in total.
+      - record: aisearch:llm_cost_usd:increase1h
+        expr: sum by (tenant) (increase(aisearch_llm_cost_usd_total[1h]))
+      - record: aisearch:llm_cost_usd:increase1h:total
+        expr: sum(increase(aisearch_llm_cost_usd_total[1h]))
+      # "Normal" burn: the 7-day average hourly cost, leaving out the hour being judged so a spike
+      # does not raise its own baseline.
+      - record: aisearch:llm_cost_usd:avg_hourly_7d
+        expr: sum by (tenant) (increase(aisearch_llm_cost_usd_total[7d] offset 1h)) / 168
+      - record: aisearch:llm_cost_usd:avg_hourly_7d:total
+        expr: sum(increase(aisearch_llm_cost_usd_total[7d] offset 1h)) / 168
+
+  - name: aisearch-cost
+    rules:
+      # 2x normal burn over 1 hour (governance.md section 10).
+      # - Floor (proposal, set it from real traffic): a quiet hour must not alert on a handful of
+      #   requests. USD per hour.
+      # - History guard: the baseline divides by 168 hours whatever the series' age, so it is too
+      #   low until about a week of data exists, and the alert would fire on ordinary growth. The
+      #   last condition (>= 8000 one-minute samples, about 5.5 days) keeps a site silent until
+      #   then. Governance wants a configured static baseline for that period: not set yet, so a
+      #   brand-new site has no cost alert for its first days. Watch the dashboard.
+      - alert: AISearchCostBurnHigh
+        expr: |
+          (
+            aisearch:llm_cost_usd:increase1h > 2 * aisearch:llm_cost_usd:avg_hourly_7d
+            and aisearch:llm_cost_usd:increase1h > 0.50
+          )
+          and on (tenant) count_over_time(aisearch:llm_cost_usd:avg_hourly_7d[7d]) >= 8000
+        for: 5m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "LLM cost for site {{ $labels.tenant }} is over 2x its normal hourly burn"
+          description: >-
+            Site {{ $labels.tenant }} spent {{ $value | humanize }} USD in the last hour (estimate),
+            over twice the 7-day average hourly burn.
+            Per-site detail: AI Search core dashboard, "LLM tokens and cost".
+
+      - alert: AISearchCostBurnTotalHigh
+        expr: |
+          (
+            aisearch:llm_cost_usd:increase1h:total > 2 * aisearch:llm_cost_usd:avg_hourly_7d:total
+            and aisearch:llm_cost_usd:increase1h:total > 1.00
+          )
+          and count_over_time(aisearch:llm_cost_usd:avg_hourly_7d:total[7d]) >= 8000
+        for: 5m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "Total LLM cost is over 2x the normal hourly burn"
+          description: >-
+            All sites together spent {{ $value | humanize }} USD in the last hour (estimate), over
+            twice the 7-day average hourly burn.
+
+  - name: aisearch-availability
+    rules:
+      - alert: AISearchElasticsearchDown
+        expr: aisearch_dependency_up{dependency="index"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: aisearch
+        annotations:
+          summary: "AI Search cannot reach Elasticsearch (or its cluster is red)"
+          description: >-
+            The core's index probe has failed for 2 minutes: search and answers return 503.
+            Instance {{ $labels.instance }}.
+
+      - alert: AISearchTenantStoreDown
+        expr: aisearch_dependency_up{dependency="tenant_store"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: aisearch
+        annotations:
+          summary: "AI Search cannot reach its tenant store"
+          description: "Keys cannot be checked, so every authenticated call fails. Instance {{ $labels.instance }}."
+
+      - alert: AISearchMetricsAbsent
+        expr: absent(aisearch_dependency_up{dependency="index"})
+        for: 5m
+        labels:
+          severity: critical
+          service: aisearch
+        annotations:
+          summary: "No AI Search core metrics for 5 minutes"
+          description: "The core is down, or /metrics is not being scraped. The other alerts cannot fire without data."
+
+      # The probe is "credentials configured", not a call: it catches a missing or revoked key.
+      # Timeouts and refusals show in the degraded-rate alert below. Search is not affected.
+      - alert: AISearchLLMUnavailable
+        expr: aisearch_dependency_up{dependency="llm"} == 0
+        for: 15m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "The LLM has been unavailable for 15 minutes"
+          description: >-
+            Every answer is degraded to plain results (llm_unavailable) on instance
+            {{ $labels.instance }}. Search is unaffected.
+
+      # Governance section 5: a sustained degraded rate must alert, so that a silent permanent
+      # fallback is noticed. answers_disabled is a deliberate switch and disconnected is the visitor
+      # leaving: neither counts. 0.05 req/s is about 3 answers a minute, below which the ratio is noise.
+      - alert: AISearchDegradedAnswersHigh
+        expr: |
+          sum(rate(aisearch_answers_total{degraded_reason!~"none|disconnected|answers_disabled"}[10m]))
+            / sum(rate(aisearch_answers_total[10m])) > 0.20
+          and sum(rate(aisearch_answers_total[10m])) > 0.05
+        for: 15m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "More than 20% of answers are degraded"
+          description: >-
+            {{ $value | humanizePercentage }} of answers fell back to plain results over the last
+            10 minutes. By reason: AI Search core dashboard, "Degraded answers by reason".
+
+  - name: aisearch-red
+    rules:
+      # 5xx only: a 401, 403, 422 or 429 is the caller's. 0.05 req/s is about 3 requests a minute.
+      - alert: AISearchErrorRateHigh
+        expr: |
+          sum by (route) (rate(aisearch_http_requests_total{route=~"/v1/.*",status=~"5.."}[5m]))
+            / sum by (route) (rate(aisearch_http_requests_total{route=~"/v1/.*"}[5m])) > 0.05
+          and sum by (route) (rate(aisearch_http_requests_total{route=~"/v1/.*"}[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: critical
+          service: aisearch
+        annotations:
+          summary: "More than 5% of {{ $labels.route }} responses are 5xx"
+          description: "Error ratio {{ $value | humanizePercentage }} on {{ $labels.route }} over 5 minutes."
+
+      # Starting points from docs/targets.md (proposal, the team has not set targets).
+      - alert: AISearchSearchLatencyP95High
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(aisearch_http_request_duration_seconds_bucket{route="/v1/search"}[5m]))) > 1
+        for: 15m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "Search p95 latency is over 1 s"
+          description: "p95 of /v1/search is {{ $value | humanizeDuration }} (target proposal: 1 s)."
+
+      # For /v1/answer the duration runs until the stream ends.
+      - alert: AISearchAnswerLatencyP95High
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(aisearch_http_request_duration_seconds_bucket{route="/v1/answer"}[5m]))) > 12
+        for: 15m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "Answer p95 duration is over 12 s"
+          description: "p95 of a complete /v1/answer is {{ $value | humanizeDuration }} (target proposal: 12 s)."
+
+      - alert: AISearchAnswerFirstTokenP95High
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(aisearch_answer_first_token_seconds_bucket[5m]))) > 3
+        for: 15m
+        labels:
+          severity: warning
+          service: aisearch
+        annotations:
+          summary: "Answer time to first token p95 is over 3 s"
+          description: "p95 time to first token is {{ $value | humanizeDuration }} (target proposal: 3 s)."

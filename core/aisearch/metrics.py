@@ -1,9 +1,16 @@
-"""Prometheus RED metrics (rate, errors, duration). Labels are bounded: method, route template
-and status, never an id, a visitor or a query."""
+"""Prometheus metrics: RED (rate, errors, duration), answers, search outcomes and dependency health.
+
+Labels are bounded (docs/hosting.md section 8.3): method, route template, status, locale, outcome,
+degraded reason, dependency. ``tenant`` (the slug of a site) is the one documented exception and
+only on the token and cost series. Never an id, a visitor, a query or a URL.
+
+Error rate by route is derived, not exported separately: ``status=~"5.."`` over all requests of
+the same ``route`` in ``aisearch_http_requests_total``.
+"""
 
 from __future__ import annotations
 
-from prometheus_client import CollectorRegistry, Counter, Histogram, generate_latest
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 from prometheus_client.exposition import CONTENT_TYPE_LATEST
 
 CONTENT_TYPE = CONTENT_TYPE_LATEST
@@ -45,6 +52,22 @@ class Metrics:
             ["tenant"],
             registry=self.registry,
         )
+        # Zero-hit rate (docs/hosting.md section 8.2). By locale, not by site: tenant is not an
+        # allowed label here. Only the first page of a search counts, so "show more" does not
+        # skew it. ``answer`` counts every /v1/answer: no hits means no LLM call, no summary.
+        self.queries = Counter(
+            "aisearch_search_queries_total",
+            "Searches and answer requests by endpoint, locale and outcome (results, no_result)",
+            ["endpoint", "locale", "outcome"],
+            registry=self.registry,
+        )
+        # Set whenever the dependencies are probed (/health, /ready, /v1/health, /metrics).
+        self.dependency_up = Gauge(
+            "aisearch_dependency_up",
+            "1 when the last probe of the dependency (index, llm, tenant_store) said up, else 0",
+            ["dependency"],
+            registry=self.registry,
+        )
         self.first_token = Histogram(
             "aisearch_answer_first_token_seconds",
             "Time from the LLM call to its first group or summary event",
@@ -80,6 +103,13 @@ class Metrics:
             self.llm_cost.labels(tenant).inc(cost_usd)
         if first_token_seconds is not None:
             self.first_token.observe(first_token_seconds)
+
+    def record_query(self, endpoint: str, locale: str, hit_count: int) -> None:
+        """One search (first page) or answer request. ``endpoint`` is ``search`` or ``answer``."""
+        self.queries.labels(endpoint, locale, "results" if hit_count else "no_result").inc()
+
+    def set_dependency(self, dependency: str, up: bool) -> None:
+        self.dependency_up.labels(dependency).set(1 if up else 0)
 
     def observe(self, method: str, route: str, status: int, seconds: float) -> None:
         self.requests.labels(method, route, str(status)).inc()

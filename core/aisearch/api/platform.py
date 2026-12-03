@@ -1,8 +1,9 @@
 """The platform contract, outside ``/v1`` (docs/hosting.md section 8): ``/health``, ``/ready`` and
 ``/metrics``. Not part of the tenant-facing API, so not in the OpenAPI schema.
 
-``/metrics`` carries aggregate counters only (no tenants, visitors or queries). Keep it off the
-public virtual server, as the other unversioned endpoints.
+``/metrics`` carries aggregates only: no visitors or queries, and a site's slug only on the token
+and cost series (docs/hosting.md section 8.3). Keep it off the public virtual server, as the other
+unversioned endpoints.
 """
 
 from __future__ import annotations
@@ -55,4 +56,10 @@ async def ready(services: ServicesDep) -> JSONResponse:
 
 @router.get("/metrics")
 async def metrics(services: ServicesDep) -> Response:
+    # Probing sets aisearch_dependency_up, so the gauge is as fresh as the scrape (the probes are
+    # cheap and bounded by the health timeout; the LLM probe makes no call).
+    await asyncio.gather(
+        check_health(services),
+        tenant_store_status(services, services.settings.health_timeout_seconds),
+    )
     return Response(services.metrics.render(), media_type=CONTENT_TYPE)
