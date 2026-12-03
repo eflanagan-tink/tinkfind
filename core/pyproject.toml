@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aisearch-core"
+version = "0.1.0"
+description = "Tink AI Search core service (multi-tenant search, ingestion and answers)"
+requires-python = ">=3.12"
+# Direct dependencies are pinned exactly. requirements.txt and
+# requirements-dev.txt are the same pins compiled with hashes (see README).
+dependencies = [
+  "fastapi==0.165.1",
+  "uvicorn==0.55.0",
+  "pydantic==2.14.4",
+  "pydantic-settings==2.16.4",
+  "sqlalchemy==2.1.9",
+  "structlog==26.1.0",
+  "httpx==0.29.0",
+  "typer==0.29.3",
+  "prometheus-client==0.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.2.0",
+  "pytest-asyncio==1.5.0",
+  "ruff==0.17.6",
+  "PyYAML==6.0.4",
+  "pip-tools==7.7.0",
+]
+
+[project.scripts]
+aisearch = "aisearch.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["aisearch*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error::DeprecationWarning:aisearch.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "S", "C4", "RUF", "ASYNC"]
+ignore = [
+  "B008",  # FastAPI uses Depends() in argument defaults
+  "S101",  # assert is fine in tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "S311"]  # throwaway test credentials
+
+[tool.ruff.format]
+quote-style = "double"
