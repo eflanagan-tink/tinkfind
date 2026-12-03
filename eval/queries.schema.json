@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "eval/queries.schema.json",
+  "title": "AI Search eval query record",
+  "description": "One line of eval/queries.jsonl. See eval/README.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["qid", "query", "locale", "expected_behavior", "expected"],
+  "properties": {
+    "qid": {
+      "type": "string",
+      "pattern": "^(EXAMPLE|Q)-[0-9]{3,4}$",
+      "description": "Stable query id. EXAMPLE-nnn for format samples, Q-nnn for real queries. Never reused."
+    },
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "description": "Query text after PII review, as typed by the visitor (typos kept)."
+    },
+    "locale": {
+      "type": "string",
+      "enum": ["fr", "en"],
+      "description": "Language of the query and the locale filter sent to the API."
+    },
+    "intent": {
+      "type": "string",
+      "enum": ["navigational", "informational", "policy", "out_of_scope", "other"],
+      "description": "Optional label used to slice results."
+    },
+    "expected_behavior": {
+      "type": "string",
+      "enum": ["answer", "refuse"],
+      "description": "answer: the index holds supporting content. refuse: the index cannot support an answer (out of scope, personal data, no content); the service must refuse or fall back, not invent."
+    },
+    "expected": {
+      "type": "array",
+      "description": "Graded relevance judgements. Documents not listed are 0. Must be empty when expected_behavior is refuse.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["doc", "grade"],
+        "properties": {
+          "doc": {
+            "type": "string",
+            "description": "Document id {entity_id}:{locale} once ids exist, or an absolute https URL before that.",
+            "oneOf": [
+              { "pattern": "^[A-Za-z0-9_-]+:(fr|en)$" },
+              { "pattern": "^https://[^\\s]+$" }
+            ]
+          },
+          "grade": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3,
+            "description": "0 irrelevant or misleading, 1 related, 2 relevant, 3 best answer."
+          }
+        }
+      }
+    },
+    "source": {
+      "type": "string",
+      "enum": ["search_log", "synthetic", "example"],
+      "description": "Where the query came from. synthetic = written by the team (e.g. refusal probes), not from logs."
+    },
+    "pii_review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewed_by", "signed_off_by", "date"],
+      "description": "Law 25 review record. Required for every non-example row.",
+      "properties": {
+        "reviewed_by": { "type": "string", "minLength": 1 },
+        "signed_off_by": { "type": "string", "minLength": 1 },
+        "date": { "type": "string", "format": "date" }
+      }
+    },
+    "labelled_by": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Labellers (two for real rows)."
+    },
+    "index_snapshot": {
+      "type": "string",
+      "description": "Identifier of the index or crawl snapshot the labels were made against."
+    },
+    "notes": { "type": "string" },
+    "example": {
+      "type": "boolean",
+      "description": "true marks a format sample that is not collected data and is excluded from every metric."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "expected_behavior": { "const": "refuse" } }, "required": ["expected_behavior"] },
+      "then": { "properties": { "expected": { "maxItems": 0 } } },
+      "else": { "properties": { "expected": { "minItems": 1 } } }
+    },
+    {
+      "if": { "required": ["example"], "properties": { "example": { "const": true } } },
+      "then": {
+        "properties": { "source": { "const": "example" }, "qid": { "pattern": "^EXAMPLE-[0-9]{3,4}$" } }
+      },
+      "else": {
+        "required": ["pii_review", "source", "labelled_by", "index_snapshot"],
+        "properties": { "source": { "enum": ["search_log", "synthetic"] }, "qid": { "pattern": "^Q-[0-9]{3,4}$" } }
+      }
+    }
+  ]
+}
