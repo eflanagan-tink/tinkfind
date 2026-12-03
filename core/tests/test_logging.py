@@ -39,7 +39,7 @@ async def test_request_log_has_the_standard_fields_and_leaks_nothing(
         headers=bearer(tenant.secret)
         | {"X-End-User-IP": "198.51.100.77", "X-Request-Id": "rid-42"},
     )
-    assert response.status_code == 501
+    assert response.status_code == 200
     raw = json.dumps(log_lines())
 
     lines = [line for line in json.loads(raw) if line["message"] == "request"]
@@ -48,7 +48,7 @@ async def test_request_log_has_the_standard_fields_and_leaks_nothing(
     assert line["request_id"] == "rid-42"
     assert line["service_name"] == "aisearch-core"
     assert line["level"] == "info"
-    assert line["status"] == 501
+    assert line["status"] == 200
     assert line["tenant_id"] == tenant.tenant_id
     assert {"timestamp", "method", "path", "duration_ms"} <= set(line)
 

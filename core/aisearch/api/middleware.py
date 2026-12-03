@@ -13,6 +13,7 @@ import uuid
 
 import structlog
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -93,28 +94,45 @@ class RequestContextMiddleware:
 
 
 class BodyLimitMiddleware:
-    """413 when ``Content-Length`` is over the limit. A chunked body without a length is not
-    caught here; the ingestion endpoints must enforce the limit while reading if they accept one."""
+    """413 when the request body is over the limit: from ``Content-Length`` when the client sends
+    one, and from the bytes actually read when it does not (chunked uploads). The streaming check
+    raises while the route reads the body, so nothing is parsed, let alone written, past the
+    limit; the error handler turns it into the same problem+json."""
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:
         self.app = app
         self.max_bytes = max_bytes
 
+    def _too_large(self) -> str:
+        return f"The request body is over {self.max_bytes // (1024 * 1024)} MiB."
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             length = Headers(scope=scope).get("content-length", "")
             if length.isdigit() and int(length) > self.max_bytes:
-                mib = self.max_bytes // (1024 * 1024)
                 response = build_problem(
                     Request(scope),
                     status=413,
                     slug="payload-too-large",
                     title="Payload too large",
-                    detail=f"The request body is over {mib} MiB.",
+                    detail=self._too_large(),
                     headers={"Connection": "close"},
                 )
                 await response(scope, receive, send)
                 return
+            received = 0
+
+            async def counting_receive() -> Message:
+                nonlocal received
+                message = await receive()
+                if message["type"] == "http.request":
+                    received += len(message.get("body", b""))
+                    if received > self.max_bytes:
+                        raise HTTPException(413, detail=self._too_large())
+                return message
+
+            await self.app(scope, counting_receive, send)
+            return
         await self.app(scope, receive, send)
 
 

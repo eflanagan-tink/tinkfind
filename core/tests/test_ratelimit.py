@@ -137,8 +137,8 @@ async def test_visitor_limit_returns_429_with_retry_after_and_a_problem_body(
 ) -> None:
     headers = bearer(tight_tenant.secret) | {"X-End-User-IP": "198.51.100.7"}
     async with make_client(tight_app) as client:
-        assert (await search(client, headers)).status_code == 501
-        assert (await search(client, headers)).status_code == 501
+        assert (await search(client, headers)).status_code == 200
+        assert (await search(client, headers)).status_code == 200
         limited = await search(client, headers)
     assert limited.status_code == 429
     assert 1 <= int(limited.headers["retry-after"]) <= 60
@@ -158,8 +158,8 @@ async def test_with_a_secret_key_each_forwarded_ip_is_its_own_visitor(
     async with make_client(tight_app) as client:
         for visitor in ("198.51.100.1", "198.51.100.2"):
             headers = bearer(tight_tenant.secret) | {"X-End-User-IP": visitor}
-            assert (await search(client, headers)).status_code == 501
-            assert (await search(client, headers)).status_code == 501
+            assert (await search(client, headers)).status_code == 200
+            assert (await search(client, headers)).status_code == 200
             assert (await search(client, headers)).status_code == 429
 
 
@@ -173,11 +173,11 @@ async def test_with_a_public_key_x_end_user_ip_is_ignored_and_the_socket_address
         for spoofed in ("198.51.100.1", "198.51.100.2", "198.51.100.3"):
             headers = public_headers(tight_tenant.public) | {"X-End-User-IP": spoofed}
             statuses.append((await search(client, headers)).status_code)
-    assert statuses == [501, 501, 429]  # rotating the header did not buy a fresh allowance
+    assert statuses == [200, 200, 429]  # rotating the header did not buy a fresh allowance
 
     # A different socket address is a different visitor.
     async with make_client(tight_app, "203.0.113.10") as other:
-        assert (await search(other, public_headers(tight_tenant.public))).status_code == 501
+        assert (await search(other, public_headers(tight_tenant.public))).status_code == 200
 
 
 async def test_secret_key_without_the_header_is_limited_by_socket_address(
@@ -187,7 +187,7 @@ async def test_secret_key_without_the_header_is_limited_by_socket_address(
 ) -> None:
     async with make_client(tight_app, "10.1.1.1") as client:
         codes = [(await search(client, bearer(tight_tenant.secret))).status_code for _ in range(3)]
-    assert codes == [501, 501, 429]
+    assert codes == [200, 200, 429]
 
 
 async def test_site_limit_applies_across_visitors(
@@ -200,7 +200,7 @@ async def test_site_limit_applies_across_visitors(
         for number in range(7):
             headers = bearer(tight_tenant.secret) | {"X-End-User-IP": f"198.51.100.{number}"}
             responses.append(await search(client, headers))
-    assert [r.status_code for r in responses] == [501] * 5 + [429, 429]
+    assert [r.status_code for r in responses] == [200] * 5 + [429, 429]
     # Reported as the site's limit, not a visitor's.
     assert responses[-1].json()["detail"] == "Site rate limit exceeded."
 
@@ -216,5 +216,5 @@ async def test_answer_has_its_own_tighter_visitor_limit(
         second = await client.post("/v1/answer", json=SEARCH_BODY, headers=headers)
         # Search is a separate allowance for the same visitor.
         searched = await search(client, headers)
-    assert (first.status_code, second.status_code) == (501, 429)
-    assert searched.status_code == 501
+    assert (first.status_code, second.status_code) == (200, 429)
+    assert searched.status_code == 200

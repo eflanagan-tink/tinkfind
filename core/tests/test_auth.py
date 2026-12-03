@@ -1,7 +1,7 @@
 """Key scopes on the real endpoints (docs/api/openapi.yaml, "Authentication").
 
-A 501 means the request got past authentication and rate limiting to the (not yet built)
-handler, which is how these tests tell "accepted" from "refused"."""
+A response that is not 401, 403 or 429 means the request got past authentication, scope and
+rate limiting to the handler, which is how these tests tell "accepted" from "refused"."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from aisearch.errors import ValidationProblem
 from aisearch.tenants.service import TenantService
 from tests.conftest import DOCUMENT, SEARCH_BODY, TenantKeys, bearer, public_headers, services_of
 
-ACCEPTED = 501
+REFUSED = (401, 403, 429)
 
 
 # --- write endpoints are secret-key only ---
@@ -34,7 +34,7 @@ async def test_secret_key_is_accepted_on_every_write(
     client: httpx.AsyncClient, tenant: TenantKeys, method: str, path: str, body: object
 ) -> None:
     response = await client.request(method, path, json=body, headers=bearer(tenant.secret))
-    assert response.status_code == ACCEPTED
+    assert response.status_code not in REFUSED
 
 
 @pytest.mark.parametrize(("method", "path", "body"), WRITES)
@@ -124,7 +124,7 @@ async def test_public_key_is_accepted_on_search_and_answer_from_an_allowed_origi
         response = await client.post(
             path, json=SEARCH_BODY, headers=public_headers(tenant.public, origin)
         )
-        assert response.status_code == ACCEPTED, origin
+        assert response.status_code not in REFUSED, origin
 
 
 async def test_public_key_falls_back_to_referer_when_there_is_no_origin(
@@ -134,7 +134,7 @@ async def test_public_key_falls_back_to_referer_when_there_is_no_origin(
         "Referer": "https://www.example.com/fr/recherche?q=billet"
     }
     response = await client.post("/v1/search", json=SEARCH_BODY, headers=headers)
-    assert response.status_code == ACCEPTED
+    assert response.status_code not in REFUSED
 
 
 @pytest.mark.parametrize(
@@ -178,7 +178,7 @@ async def test_a_bad_origin_cannot_be_rescued_by_a_good_referer(
 async def test_secret_key_ignores_origin(client: httpx.AsyncClient, tenant: TenantKeys) -> None:
     headers = bearer(tenant.secret) | {"Origin": "https://anything.invalid"}
     response = await client.post("/v1/search", json=SEARCH_BODY, headers=headers)
-    assert response.status_code == ACCEPTED
+    assert response.status_code not in REFUSED
 
 
 async def test_disabled_site_is_refused(

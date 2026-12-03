@@ -4,7 +4,7 @@ authentication, limits and error shapes."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 
 import httpx
@@ -15,18 +15,10 @@ from aisearch import registry
 from aisearch.app import create_app
 from aisearch.config import Settings
 from aisearch.db import session_scope
-from aisearch.interfaces import IndexBackend, IndexSpec
-from aisearch.models import (
-    Chunk,
-    DependencyStatus,
-    GenerationState,
-    Passage,
-    RetrievalQuery,
-    SiteRef,
-    UpsertResult,
-)
+from aisearch.models import DependencyStatus
 from aisearch.services import Services
 from aisearch.tenants.service import TenantService
+from tests.memory_index import MemoryIndex
 
 SEARCH_BODY = {"query": "changer mon billet", "locale": "fr"}
 DOCUMENT = {
@@ -41,12 +33,13 @@ DOCUMENT = {
 }
 
 
-class FakeIndex(IndexBackend):
-    """Health only; flip ``up`` to simulate an outage."""
+class FakeIndex(MemoryIndex):
+    """A working in-memory index; flip ``up`` to simulate an outage."""
 
     name = "fake"
 
     def __init__(self) -> None:
+        super().__init__()
         self.up = True
 
     async def health(self) -> DependencyStatus:
@@ -55,41 +48,6 @@ class FakeIndex(IndexBackend):
             if self.up
             else DependencyStatus(status="down")
         )
-
-    async def ensure_index(self, site: SiteRef, spec: IndexSpec) -> None:
-        raise NotImplementedError
-
-    async def upsert_document(
-        self,
-        site: SiteRef,
-        document_id: str,
-        chunks: Sequence[Chunk],
-        *,
-        generation: str | None = None,
-    ) -> UpsertResult:
-        raise NotImplementedError
-
-    async def delete_document(self, site: SiteRef, document_id: str) -> bool:
-        raise NotImplementedError
-
-    async def delete_documents(
-        self, site: SiteRef, *, doc_type: str | None = None, locale: str | None = None
-    ) -> int:
-        raise NotImplementedError
-
-    async def mark_generation(self, site: SiteRef, generation: str) -> GenerationState:
-        raise NotImplementedError
-
-    async def purge_stale(self, site: SiteRef, generation: str) -> int:
-        raise NotImplementedError
-
-    async def bm25_search(self, site: SiteRef, query: RetrievalQuery) -> list[Passage]:
-        raise NotImplementedError
-
-    async def knn_search(
-        self, site: SiteRef, vector: Sequence[float], query: RetrievalQuery
-    ) -> list[Passage]:
-        raise NotImplementedError
 
 
 @dataclass

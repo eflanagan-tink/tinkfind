@@ -44,7 +44,10 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["error::DeprecationWarning:aisearch.*"]
-markers = ["live: calls the real Anthropic API (paid); skipped unless ANTHROPIC_API_KEY is set"]
+markers = [
+  "live: calls the real Anthropic API (paid); skipped unless ANTHROPIC_API_KEY is set",
+  "integration: needs the local Elasticsearch (skipped when it is not reachable)",
+]
 
 [tool.ruff]
 line-length = 100
