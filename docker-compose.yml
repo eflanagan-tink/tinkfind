@@ -1,0 +1,46 @@
+# Local development stack: Elasticsearch only. The core service runs on the
+# host (see core/README.md); nothing else runs in Docker.
+#
+# Security is ON: the `elastic` superuser password comes from ELASTIC_PASSWORD
+# in the git-ignored .env (generate it with scripts/init-env.sh). We keep
+# security on, rather than off and bound to localhost, so that local runs
+# exercise the same credential path as INT/QA/PP/PROD, and nothing else on the
+# machine can read or wipe the index without the password. TLS is off for the
+# HTTP layer (single local node), and the port is published on 127.0.0.1 only.
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.3.0
+    container_name: aisearch-elasticsearch
+    environment:
+      discovery.type: single-node
+      cluster.name: aisearch-local
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: basic
+      xpack.ml.enabled: "false"
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?run scripts/init-env.sh to create .env}
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - aisearch-es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -s -u "elastic:$${ELASTIC_PASSWORD}"
+          "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s"
+          | grep -qE '"status":"(green|yellow)"'
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  aisearch-es-data:
