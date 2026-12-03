@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>&lt;ai-search&gt; demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; line-height: 1.5; margin: 0; color: #1a1a1a; background: #fff; }
+    main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+    h1 { font-size: 1.5rem; margin-top: 0; }
+    .tools { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1rem 0 1.5rem; }
+    .tools button, .tools select { min-height: 2.5rem; padding: .25rem .75rem; font: inherit; }
+    .note { color: #595959; font-size: .9rem; }
+    #log { max-height: 10rem; overflow: auto; padding: .5rem; font: .8rem ui-monospace, monospace; background: #f4f4f4; }
+    /* Theming: any --ai-search-* variable can be set from the page. */
+    ai-search { --ai-search-color-accent: #0b5cad; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>&lt;ai-search&gt; demo</h1>
+    <p class="note" id="mode"></p>
+
+    <div class="tools" role="group" aria-label="Demo scenarios">
+      <button type="button" data-q="change my ticket">Normal answer</button>
+      <button type="button" data-q="degraded mode">LLM down (degraded)</button>
+      <button type="button" data-q="stream error">Stream error</button>
+      <button type="button" data-q="rate limit">Answer rate-limited (429)</button>
+      <button type="button" data-q="empty">No results</button>
+      <button type="button" data-q="inject">Hostile summary</button>
+      <label>Language
+        <select id="lang"><option value="en">English</option><option value="fr">Français</option></select>
+      </label>
+    </div>
+
+    <ai-search id="search" endpoint="/ai-search/v1" locale="en"></ai-search>
+
+    <h2>Events</h2>
+    <pre id="log" aria-live="off"></pre>
+  </main>
+
+  <script type="module">
+    import '../ai-search.js';
+    import { createMockFetch } from '../mock.js';
+
+    const el = document.getElementById('search');
+    const params = new URLSearchParams(location.search);
+
+    // ?endpoint=/ai-search/v1 (or a full URL) and optional &public-key=... talk to a real backend.
+    if (params.has('endpoint')) {
+      el.setAttribute('endpoint', params.get('endpoint'));
+      if (params.has('public-key')) el.setAttribute('public-key', params.get('public-key'));
+      document.getElementById('mode').textContent = 'Live mode: requests go to ' + params.get('endpoint');
+    } else {
+      el.fetchImpl = createMockFetch();
+      document.getElementById('mode').textContent =
+        'Mock mode: no backend needed. The buttons run canned scenarios; add ?endpoint=/ai-search/v1 to the URL to use a real one.';
+    }
+    if (params.get('answers') === 'off') el.setAttribute('answers', 'off');
+
+    for (const b of document.querySelectorAll('[data-q]')) {
+      b.addEventListener('click', () => { el.search(b.dataset.q); el.focus(); });
+    }
+    document.getElementById('lang').addEventListener('change', (e) => {
+      document.documentElement.lang = e.target.value;
+      el.setAttribute('locale', e.target.value);
+    });
+
+    // Analytics hook example: every widget event bubbles out of the shadow DOM.
+    const log = document.getElementById('log');
+    for (const name of ['search', 'results', 'answer-done', 'error', 'result-click']) {
+      el.addEventListener('ai-search:' + name, (e) => {
+        log.textContent = name + ' ' + JSON.stringify(e.detail) + '\n' + log.textContent;
+        // Demo only: do not follow result links away from the page.
+        if (name === 'result-click') e.preventDefault();
+      });
+    }
+  </script>
+</body>
+</html>

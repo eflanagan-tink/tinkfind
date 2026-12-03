@@ -1,0 +1,14 @@
+{
+  "name": "@tink/ai-search-widget",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The <ai-search> web component. Plain ES modules, no dependencies, no build step.",
+  "type": "module",
+  "main": "ai-search.js",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
