@@ -1,0 +1,160 @@
+# AI Search core service
+
+The multi-tenant core of Tink AI Search: FastAPI, `/v1` API from [`docs/api/openapi.yaml`](../docs/api/openapi.yaml)
+(the contract of record), tenants and API keys, rate limiting, and the interfaces that ingestion, search,
+the LLM, the crawler and the widget plug into.
+
+**Status: foundation.** `GET /v1/health` works against the real Elasticsearch. The other seven `/v1`
+endpoints authenticate, rate-limit and validate the request, then answer `501` problem+json until the
+feature work items fill them in (see [Extension points](#extension-points)).
+
+## Setup
+
+Needs Python 3.12 or later (developed on 3.14) and Docker (Elasticsearch only).
+
+```bash
+# 1. From the repo root: .env with a generated Elasticsearch password, then Elasticsearch.
+scripts/init-env.sh
+docker compose up -d            # single-node Elasticsearch 9.3.0, 127.0.0.1:9200, ~1 GB heap
+docker compose ps               # wait for "healthy"
+
+# 2. The service.
+cd core
+python3 -m venv .venv           # on Debian/Ubuntu this needs the python3-venv package
+.venv/bin/python -m pip install -r requirements-dev.txt --require-hashes
+.venv/bin/python -m pip install -e . --no-deps
+```
+
+`requirements.txt` (runtime) and `requirements-dev.txt` are compiled with hashes from the exact pins in
+`pyproject.toml`: `pip-compile --generate-hashes --strip-extras pyproject.toml -o requirements.txt` and
+`pip-compile --generate-hashes --extra dev pyproject.toml -o requirements-dev.txt`.
+
+Elasticsearch runs with security on. The `elastic` password is `ELASTIC_PASSWORD` in the git-ignored
+repo-root `.env` (docker compose reads it); the core reads the same value as `ELASTICSEARCH_PASSWORD`.
+
+## Configuration
+
+Environment variables, or `../.env` (repo root, shared with docker compose) then `core/.env` as an override.
+[`.env.example`](../.env.example) lists them all.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `APP_ENV` | `local` | `local`, `int`, `qa`, `pp`, `prod`. Outside `local` the app **refuses to start** unless `ADMIN_PASSWORD` is set and is not `admin` |
+| `DATABASE_URL` | `sqlite:///./aisearch.db` | Tenant and key store (SQLAlchemy URL; MariaDB later) |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | `admin`, `admin` (local only) | The one admin account |
+| `INDEX_BACKEND`, `EMBEDDER`, `RERANKER`, `LLM_PROVIDER`, `RATE_LIMITER`, `SOURCE_CONNECTOR` | `elasticsearch`, `hashing`, `none`, `stub`, `memory`, `sitemap` | Implementation to use, by name |
+| `ELASTICSEARCH_URL`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` | local ES | Elasticsearch access |
+| `RATE_LIMIT_*` | governance.md section 4 | Per-site and per-visitor limits |
+| `LOG_LEVEL` | `INFO` | JSON logs on stdout |
+
+## Run
+
+```bash
+cd core
+.venv/bin/uvicorn aisearch.app:create_app --factory --no-proxy-headers --port 8000
+curl -s localhost:8000/v1/health        # {"status":"ok", ... "index":{"status":"up"} ...}
+```
+
+`--no-proxy-headers` matters locally: the core must use the real socket address for public-key visitors
+(ADR-0003). Behind Apache or NetScaler in a deployed environment, how the core learns the client address for
+public-key calls is an open platform point (docs/README.md, Platform 4); do not enable `--forwarded-allow-ips`
+without settling it. In `local`, interactive docs are at `/docs`.
+
+Platform endpoints outside `/v1`: `/health` (liveness with all dependencies), `/ready`, `/metrics` (Prometheus).
+
+## Create a tenant
+
+A tenant is one site: its own index alias, its allowed domains and locales, its keys.
+
+```bash
+cd core
+.venv/bin/python -m aisearch.cli tenant create "VIA Rail demo" -d demo.example.com -d "*.demo.example.com" --public-key
+.venv/bin/python -m aisearch.cli tenant list
+.venv/bin/python -m aisearch.cli key rotate via-rail-demo secret --grace-minutes 30
+.venv/bin/python -m aisearch.cli key revoke via-rail-demo <key-id>
+```
+
+The plaintext keys (`aisk_…` secret, `aipk_…` public) are printed **once**; only a SHA-256 of the secret part
+is stored. The same operations over HTTP Basic (`admin` / `admin` locally), not part of the public contract:
+
+```bash
+curl -u admin:admin -X POST localhost:8000/admin/tenants -H 'content-type: application/json' \
+  -d '{"name":"VIA Rail demo","allowed_domains":["demo.example.com"],"issue_public_key":true}'
+# GET /admin/tenants, GET|PATCH /admin/tenants/{id-or-slug},
+# POST /admin/tenants/{ref}/keys, POST /admin/tenants/{ref}/keys/rotate, DELETE /admin/tenants/{ref}/keys/{key-id}
+```
+
+Key rules (openapi.yaml): the secret key goes in `Authorization: Bearer`, never in a browser. The public key
+goes in `X-Search-Key`, works on `/v1/search` and `/v1/answer` only, and only from an `Origin` (or `Referer`)
+on the site's domains. `*.example.com` matches subdomains only; register the bare domain too.
+
+Outside `APP_ENV=local` the tables are not created at startup: run `python -m aisearch.cli init-db` once.
+
+## Tests and lint
+
+```bash
+cd core
+.venv/bin/pytest
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+```
+
+Tests drive the real ASGI app through `httpx.AsyncClient` with an in-memory SQLite store. No Elasticsearch is
+needed: a small fake index backend stands in.
+
+## Layout
+
+```
+aisearch/
+  app.py            app factory (startup guard, wiring, middleware)
+  config.py         pydantic-settings, check_startup() (admin password guard)
+  interfaces.py     the abstract interfaces (see below)
+  models.py         canonical Document, Hit, answer events, Chunk, Passage, ...
+  registry.py       name -> implementation, from configuration
+  services.py       wired components of a running app
+  auth.py           key scopes, Origin check, Principal
+  errors.py         AppError family -> problem+json
+  api/              routers (v1/, admin.py, platform.py), deps, schemas, problems, sse, middleware
+  tenants/          tenant and key tables, key hashing, TenantService, domains
+  ratelimit/        in-memory limiter, visitor identity, per-endpoint policy
+  llm/stub.py       stub LLM provider
+  backends/elasticsearch.py   health only, for now
+  cli.py            admin CLI
+```
+
+## Extension points
+
+Each follow-up work item implements an interface, registers it by name in `aisearch/registry.py` (one line, or
+`registry.register(...)` from its module) and selects it with the environment variable. The app does not change.
+Read the docstrings in [`aisearch/interfaces.py`](aisearch/interfaces.py): they are the specification. Common
+rules: methods are `async`; build with `from_settings(settings)`; release in `aclose()`; address only
+`site.index_alias`; never log keys, document bodies or query text at INFO.
+
+| Interface | Selected by | Implement in | What an implementation must do |
+| --- | --- | --- | --- |
+| `IndexBackend` | `INDEX_BACKEND` | `aisearch/backends/elasticsearch.py` (class exists, only `health` done) | One index per site behind `site.index_alias`; `upsert_document` replaces **all** chunks of a document id; `delete_document`, `delete_documents(doc_type, locale)` (returns documents, not chunks); `mark_generation` and `purge_stale` with the refreshed-in-generation rule and persisted, shared state (404 if never marked, 409 after completion, idempotent); `bm25_search` and `knn_search` as separate calls with locale, type and taxonomy filters, fusion and rerank stay in the core; one embedding model version per index; `health` never raises |
+| `Embedder` | `EMBEDDER` (`hashing`, `bge-m3`) | `aisearch/embedders/hashing.py` (deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
+| `Reranker` | `RERANKER` (`none`, `bge-reranker`) | `aisearch/rerankers/bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
+| `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events plus a final usage event; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
+| `SourceConnector` | `SOURCE_CONNECTOR` (`sitemap`) | `aisearch/connectors/sitemap.py` | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
+| `RateLimiter` | `RATE_LIMITER` (`memory`) | `aisearch/ratelimit/memory.py` (a Redis one later) | `hit(checks)` charges all checks atomically or none, returns the longest `Retry-After`; counters shared across API nodes in production; keys never hold a raw IP |
+
+The seven endpoints to fill in are in `aisearch/api/v1/documents.py` and `aisearch/api/v1/search.py`: replace the
+`raise NotImplementedYetError(...)` with a call into a service (keep handlers thin). Authentication, scope
+enforcement, rate limits and request validation are already wired through `SecretPrincipal`, `BulkPrincipal`,
+`SearchPrincipal` and `AnswerPrincipal`. Things the handlers still own:
+
+- `principal.require_locale(body.locale)` (422 if the site does not serve the locale).
+- `PUT`: body `id` must equal the path `id`; 201 when created, 200 when replaced (`UpsertResult.created`).
+- `documents:bulk` receives raw document objects on purpose: validate each with `Document.model_validate`, report
+  failures in `rejected`, reject duplicate ids within the batch, and enforce the 16 MiB limit while reading if a
+  client sends no `Content-Length` (the middleware only checks the header).
+- `/v1/answer`: send `SSE_HEADERS`, a keepalive comment every 15 s, and the `error` event for failures after the
+  stream has started.
+
+## Logging and privacy
+
+JSON lines with `timestamp`, `level`, `message`, `request_id`, `service_name`. The request id is echoed from
+`X-Request-Id` (1 to 64 of `A-Za-z0-9._-`) or generated, and returned on every response. Values of sensitive keys
+(`query`, `api_key`, `authorization`, `ip`, ...) are replaced by `[redacted]` at every level. The request line has
+method, path (no query string), status, duration and tenant id, nothing else. Visitor addresses are only ever used
+as a salted, daily-rotating hash in the rate limiter.
