@@ -84,7 +84,7 @@ Goal: lock the decisions that are expensive to change later, before any code is 
 - [ ] ADR: how the in-house LLM is exposed (endpoint, auth, context window, streaming support, hosting location) and whether it does the two jobs (organising and summarising results) well enough in FR and EN, measured on the eval set
 - [ ] OpenAPI v0 draft of the contract and the canonical document schema
 - [ ] LLM governance answers per Tink AI standards: approvers, cost SLO per request, rate limits per tenant and per visitor, fallback behaviour, PII redaction, data residency (Law 25); approvals follow the `admin` role rules under Decisions
-- [ ] Eval set v0: 50+ real queries with expected documents, FR and EN, from VIA Rail's search logs
+- [ ] Eval set v0: 50+ queries with expected documents, FR and EN, written from the content of the local VIA Rail instance and approved by the project owner (search logs added later if they become available)
 - [ ] Targets per language: recall@5, answer citation accuracy, p95 latency, cost per answer (numbers set by the team)
 - [ ] Hosting plan: Rocky Linux VM, CI/CD in Jenkins, INT → QA → PP → PROD path
 
@@ -207,7 +207,7 @@ These apply in every phase and are checked at each exit gate.
 
 **Next steps**
 
-- [ ] Get VIA Rail's agreement and collect 50+ real queries from their search logs for the eval set
+- [ ] Write 50+ FR and EN eval queries from the local VIA Rail instance's content, for the project owner to approve
 - [ ] Name at least two people for the `admin` role
 - [ ] Write the four Phase 0 ADRs
 - [ ] Draft OpenAPI v0 and review it with one Drupal and one WordPress developer
