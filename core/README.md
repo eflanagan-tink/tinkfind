@@ -45,6 +45,12 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `INDEX_BACKEND`, `EMBEDDER`, `RERANKER`, `LLM_PROVIDER`, `RATE_LIMITER`, `SOURCE_CONNECTOR` | `elasticsearch`, `hashing`, `none`, `stub`, `memory`, `sitemap` | Implementation to use, by name |
 | `ELASTICSEARCH_URL`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` | local ES | Elasticsearch access |
 | `RATE_LIMIT_*` | governance.md section 4 | Per-site and per-visitor limits |
+| `ANTHROPIC_API_KEY` | none | Read by the Anthropic SDK itself (or an `ant auth login` profile) when `LLM_PROVIDER=claude`. Without credentials answers are degraded (`llm_unavailable`). Never logged |
+| `LLM_MODEL`, `LLM_SITE_MODELS` | `claude-opus-5-5`, `{}` | Global default model, and a per-site override by tenant slug as JSON (`{"demo": "claude-sonnet-5-5"}`) |
+| `LLM_EFFORT`, `LLM_MAX_OUTPUT_TOKENS`, `LLM_MAX_INPUT_TOKENS`, `LLM_MAX_PASSAGES` | `low`, `4096`, `6000`, `8` | Opus 5.5 cannot disable thinking, so effort `low` is the latency control; the output cap counts thinking tokens (governance section 3) |
+| `LLM_FIRST_TOKEN_TIMEOUT_SECONDS`, `LLM_TOTAL_TIMEOUT_SECONDS` | `5`, `20` | Past either, the answer is degraded (`llm_timeout`) |
+| `LLM_DAILY_TOKEN_BUDGET_PER_SITE` | `0` (unlimited) | In memory, per process. Over it: degraded (`budget_exceeded`) |
+| `LLM_INPUT_USD_PER_MTOK`, `LLM_OUTPUT_USD_PER_MTOK`, `LLM_CACHE_READ_USD_PER_MTOK`, `LLM_CACHE_WRITE_USD_PER_MTOK` | `4`, `20`, `0.20`, `5` | Rates for the cost metric (Opus 5.5 list prices) |
 | `LOG_LEVEL` | `INFO` | JSON logs on stdout |
 
 ## Run
@@ -116,7 +122,10 @@ aisearch/
   api/              routers (v1/, admin.py, platform.py), deps, schemas, problems, sse, middleware
   tenants/          tenant and key tables, key hashing, TenantService, domains
   ratelimit/        in-memory limiter, visitor identity, per-endpoint policy
-  llm/stub.py       stub LLM provider
+  llm/              stub.py, claude.py (Claude provider), prompt.py (versioned prompt),
+                    protocol.py (parser of the model's streamed output), budget.py (tokens per site)
+  answering.py      /v1/answer orchestration: results, LLM events, done, degraded mode
+  redaction.py      PII redaction of the query before it reaches the LLM
   backends/elasticsearch.py   health only, for now
   cli.py            admin CLI
 ```
@@ -134,7 +143,7 @@ rules: methods are `async`; build with `from_settings(settings)`; release in `ac
 | `IndexBackend` | `INDEX_BACKEND` | `aisearch/backends/elasticsearch.py` (class exists, only `health` done) | One index per site behind `site.index_alias`; `upsert_document` replaces **all** chunks of a document id; `delete_document`, `delete_documents(doc_type, locale)` (returns documents, not chunks); `mark_generation` and `purge_stale` with the refreshed-in-generation rule and persisted, shared state (404 if never marked, 409 after completion, idempotent); `bm25_search` and `knn_search` as separate calls with locale, type and taxonomy filters, fusion and rerank stay in the core; one embedding model version per index; `health` never raises |
 | `Embedder` | `EMBEDDER` (`hashing`, `bge-m3`) | `aisearch/embedders/hashing.py` (deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
 | `Reranker` | `RERANKER` (`none`, `bge-reranker`) | `aisearch/rerankers/bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
-| `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events plus a final usage event; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
+| `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
 | `SourceConnector` | `SOURCE_CONNECTOR` (`sitemap`) | `aisearch/connectors/sitemap.py` | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
 | `RateLimiter` | `RATE_LIMITER` (`memory`) | `aisearch/ratelimit/memory.py` (a Redis one later) | `hit(checks)` charges all checks atomically or none, returns the longest `Retry-After`; counters shared across API nodes in production; keys never hold a raw IP |
 
@@ -148,8 +157,31 @@ enforcement, rate limits and request validation are already wired through `Secre
 - `documents:bulk` receives raw document objects on purpose: validate each with `Document.model_validate`, report
   failures in `rejected`, reject duplicate ids within the batch, and enforce the 16 MiB limit while reading if a
   client sends no `Content-Length` (the middleware only checks the header).
-- `/v1/answer`: send `SSE_HEADERS`, a keepalive comment every 15 s, and the `error` event for failures after the
-  stream has started.
+- `/v1/answer` is done (`api/v1/answer.py`, `answering.py`), see [Answers](#answers).
+
+## Answers
+
+`POST /v1/answer` retrieves with `aisearch.retrieval.retrieve(services, site, RetrievalQuery) -> list[Passage]`
+(until that module exists the endpoint answers `501`; tests override the `get_retrieve` dependency), then streams
+`results`, the LLM's `group`, `summary.delta` and `citation` events, and `done`. Any LLM problem (no credentials,
+error, first token over 5 s, total over 20 s, refusal, rejected output, over budget, answers off, redaction
+failure) ends in the plain results and `done` with `degraded: true` and a `reason`. Only a bug after the first byte
+becomes an `error` event. The visitor's query is redacted (`redaction.py`) before it enters the prompt; retrieval
+gets the original text.
+
+The Claude provider asks the model for a line protocol, parsed while it streams (`llm/prompt.py`, `llm/protocol.py`):
+
+```
+@@groups
+1 | Group title | 3,1        <- passage ids as numbered in the prompt, one `group` event per line
+@@summary
+Text with citations [3] and [1].   <- [n] markers become `citation` events, renumbered per document
+```
+
+or the single line `@@no_answer`. Ids the model was not shown are dropped, and the core re-checks every event
+against the returned hits. The system prompt never varies per request (`PROMPT_VERSION` is logged with every
+answer); the query and passages travel escaped in delimited blocks as data. A live test against the real API runs
+with `ANTHROPIC_API_KEY=... .venv/bin/pytest -m live`.
 
 ## Logging and privacy
 
