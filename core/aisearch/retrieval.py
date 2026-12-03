@@ -77,7 +77,11 @@ async def retrieve(services: Services, site: SiteRef, query: RetrievalQuery) -> 
     async def vector() -> list[Passage]:
         if not re.search(r"\w", query.text):  # nothing to embed: only BM25 can say "no match"
             return []
-        (embedded,) = await embedder.embed([query.text], kind="query")
+
+        async def embed() -> list[float]:
+            return (await embedder.embed([query.text], kind="query"))[0]
+
+        embedded = await services.query_vectors.get(embedder.model_version, query.text, embed)
         return await index.knn_search(site, embedded, leg_query)
 
     legs = await asyncio.gather(keyword(), vector(), return_exceptions=True)

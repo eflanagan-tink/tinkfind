@@ -5,10 +5,13 @@ rate limiting to the handler, which is how these tests tell "accepted" from "ref
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 from fastapi import FastAPI
 
+from aisearch.api.origins import OriginPolicy
 from aisearch.auth import Principal
 from aisearch.db import session_scope
 from aisearch.errors import ValidationProblem
@@ -227,3 +230,69 @@ def test_principal_rejects_a_locale_the_site_does_not_serve() -> None:
     with pytest.raises(ValidationProblem) as raised:
         principal.require_locale("en")
     assert raised.value.extra["errors"][0]["pointer"] == "/locale"
+
+
+async def test_cors_headers_go_only_to_registered_domains_of_enabled_sites(
+    app: FastAPI, client: httpx.AsyncClient, tenant: TenantKeys
+) -> None:
+    def preflight(origin: str) -> object:
+        return client.options(
+            "/v1/search",
+            headers={"Origin": origin, "Access-Control-Request-Method": "POST"},
+        )
+
+    registered = await preflight("https://www.example.com")
+    assert registered.headers["access-control-allow-origin"] == "https://www.example.com"
+    assert "x-search-key" in registered.headers["access-control-allow-headers"].lower()
+
+    for origin in ("https://evil.example.org", "null", "https://example.com"):
+        refused = await preflight(origin)  # no allow headers: the browser refuses
+        assert refused.status_code == 204
+        assert not [h for h in refused.headers if h.startswith("access-control-")], origin
+
+    wildcard = await preflight("https://shop.demo.test")  # registered as *.demo.test
+    assert wildcard.headers["access-control-allow-origin"] == "https://shop.demo.test"
+
+    # A response is readable by the registered origin only, whatever key it presents.
+    other = await client.post(
+        "/v1/search",
+        json=SEARCH_BODY,
+        headers=public_headers(tenant.public, "https://evil.example.org"),
+    )
+    assert other.status_code == 403
+    assert "access-control-allow-origin" not in other.headers
+
+
+async def test_a_disabled_site_gets_no_cors_headers(
+    app: FastAPI, client: httpx.AsyncClient, tenant: TenantKeys
+) -> None:
+    with session_scope(services_of(app).session_factory) as session:
+        TenantService(session).update_tenant(tenant.slug, enabled=False)
+    preflight = await client.options(
+        "/v1/answer",
+        headers={"Origin": "https://www.example.com", "Access-Control-Request-Method": "POST"},
+    )
+    assert "access-control-allow-origin" not in preflight.headers
+
+
+async def test_the_origin_policy_reads_the_domains_once_per_ttl_for_concurrent_callers(
+    app: FastAPI, tenant: TenantKeys
+) -> None:
+    now = 1000.0
+    policy = OriginPolicy(services_of(app).session_factory, ttl=60.0, clock=lambda: now)
+    loads = 0
+    load = policy._load
+
+    def counting() -> frozenset[str]:
+        nonlocal loads
+        loads += 1
+        return load()
+
+    policy._load = counting  # type: ignore[method-assign]
+
+    answers = await asyncio.gather(*(policy.allows("https://www.example.com") for _ in range(20)))
+    assert all(answers) and loads == 1
+    assert await policy.allows("https://elsewhere.test") is False and loads == 1
+
+    now += 61
+    assert await policy.allows("https://www.example.com") and loads == 2

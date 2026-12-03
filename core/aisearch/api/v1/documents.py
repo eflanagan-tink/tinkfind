@@ -35,6 +35,11 @@ GenerationPath = Annotated[str, Path(pattern=r"^[A-Za-z0-9._-]{1,64}$")]
 
 _errors = {code: {"model": Problem} for code in (400, 401, 403, 413, 422, 429, 503)}
 
+# The routes whose body may be as large as ``max_body_bytes`` (BodyLimitMiddleware): the ones that
+# carry documents. Every other route takes ``max_small_body_bytes`` at most. A test checks that
+# these are real routes.
+LARGE_BODY_ROUTES = (("PUT", "/v1/documents/{id}"), ("POST", "/v1/documents:bulk"))
+
 
 @router.put(
     "/documents/{id}",

@@ -12,7 +12,6 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlsplit
 
 import httpx
 import typer
@@ -22,12 +21,12 @@ from aisearch.evals import targets as targeting
 from aisearch.evals.client import CoreClient
 from aisearch.evals.runner import Run, run_eval
 from aisearch.evals.schema import Query, QueryFileError, load_queries
+from aisearch.net import check_core_url
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_QUERIES = REPO_ROOT / "eval" / "queries.jsonl"
 DEFAULT_SCHEMA = REPO_ROOT / "eval" / "queries.schema.json"
 DEFAULT_TARGETS = REPO_ROOT / "docs" / "targets.json"
-LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="AI Search eval harness.")
 
@@ -112,13 +111,10 @@ def run(
     key = os.environ.get(site_key_env, "").strip()
     if not key:
         raise _fail(f"environment variable {site_key_env} is not set or empty")
-    parts = urlsplit(core_url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise _fail("--core-url must be an absolute http or https URL")
-    if parts.scheme == "http" and parts.hostname not in LOOPBACK and not allow_insecure_http:
-        raise _fail(
-            "plain http:// to a non-local core would send the key in clear (--allow-insecure-http)"
-        )
+    try:
+        check_core_url(core_url, allow_insecure=allow_insecure_http)
+    except ValueError as exc:
+        raise _fail(f"--core-url: {exc}") from exc
     targets_data = None
     if gate or targets.exists():
         try:

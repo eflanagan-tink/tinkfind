@@ -17,7 +17,6 @@ unsafe in the parser), it skips what it should not render.
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
@@ -26,7 +25,8 @@ from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from aisearch.extract.dates import parse_timestamp
 from aisearch.extract.urls import entity_id_for, host_of, normalize_url
-from aisearch.models import Document
+from aisearch.models import SUPPORTED_LOCALES, Document
+from aisearch.text import HIDDEN_STYLE, squash
 
 MAX_TITLE = 500
 MAX_BODY = 200_000
@@ -36,9 +36,6 @@ _MAX_DEPTH = 150
 _MAX_BANNER_TEXT = 1500  # a node with more text than this is not a cookie banner
 
 _DOC_TYPE = re.compile(r"^[a-z0-9_-]{1,64}$")
-_WHITESPACE = re.compile(r"\s+")  # \s covers no-break spaces
-_INVISIBLE = dict.fromkeys((0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF))  # zero-width characters
-_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 _TITLE_SEPARATORS = re.compile(
     r"\s+[" + re.escape("|-" + "".join(map(chr, (0x2013, 0x2014, 0xB7, 0x3A, 0xBB)))) + r"]\s+"
 )
@@ -180,7 +177,7 @@ class TypeRule:
 @dataclass(frozen=True, slots=True)
 class ExtractConfig:
     # Locales to keep; a page in any other language is skipped, never sent as a wrong locale.
-    locales: tuple[str, ...] = ("fr", "en")
+    locales: tuple[str, ...] = SUPPORTED_LOCALES
     # Used when a page declares no language at all (no <html lang>, header or /fr/ path).
     default_locale: str | None = None
     default_type: str = "page"
@@ -262,10 +259,6 @@ def _meta(parser: LexborHTMLParser, *keys: str) -> str | None:
     return None
 
 
-def _clean_inline(text: str) -> str:
-    return _WHITESPACE.sub(" ", unicodedata.normalize("NFC", text).translate(_INVISIBLE)).strip()
-
-
 def _robots_noindex_meta(parser: LexborHTMLParser, names: tuple[str, ...]) -> bool:
     for name in names:
         for node in parser.css(f'meta[name="{name}" i]'):
@@ -322,7 +315,7 @@ def _doc_type(url: str, config: ExtractConfig) -> str:
 
 def _description(parser: LexborHTMLParser) -> str | None:
     text = _meta(parser, "description", "og:description")
-    cleaned = _clean_inline(text) if text else ""
+    cleaned = squash(text) if text else ""
     return cleaned[:MAX_DESCRIPTION] or None
 
 
@@ -355,7 +348,7 @@ def _updated_at(
 
 def _title(parser: LexborHTMLParser, root: LexborNode | None) -> str:
     """``og:title``, then ``<title>``, then the first ``<h1>``; a trailing site name is cut."""
-    site = _clean_inline(_meta(parser, "og:site_name") or "")
+    site = squash(_meta(parser, "og:site_name") or "")
     title_node = parser.css_first("title")
     h1_node = (root.css_first("h1") if root is not None else None) or parser.css_first("h1")
     candidates = (
@@ -364,7 +357,7 @@ def _title(parser: LexborHTMLParser, root: LexborNode | None) -> str:
         h1_node.text(separator=" ") if h1_node is not None else None,
     )
     for raw in candidates:
-        text = _clean_inline(raw or "")
+        text = squash(raw or "")
         if text:
             return _strip_site_name(text, site)[:MAX_TITLE]
     return ""
@@ -421,7 +414,7 @@ def render_body(
 
 
 def _same(a: str, b: str) -> bool:
-    return _clean_inline(a).casefold() == _clean_inline(b).casefold()
+    return squash(a).casefold() == squash(b).casefold()
 
 
 def _join(tokens: list[tuple[str, str]]) -> str:
@@ -445,7 +438,7 @@ class _Renderer:
         self.after_break = False
 
     def flush(self, kind: str) -> None:
-        text = _clean_inline("".join(self.buffer))
+        text = squash("".join(self.buffer))
         self.buffer = []
         if not text:
             return
@@ -466,7 +459,7 @@ class _Renderer:
         if (attrs.get("role") or "").lower() in _DROP_ROLES:
             return True
         style = attrs.get("style")
-        if style and _HIDDEN_STYLE.search(style):
+        if style and HIDDEN_STYLE.search(style):
             return True
         classes = (attrs.get("class") or "").lower().split()
         if _HIDDEN_CLASSES.intersection(classes):
@@ -529,7 +522,7 @@ class _Renderer:
             inner = _Renderer(drop_headers=self.drop_headers, root=self.root)
             inner.walk(cell, "p", depth)
             inner.flush("p")
-            cell_text = _clean_inline(" ".join(text for _, text in inner.tokens))
+            cell_text = squash(" ".join(text for _, text in inner.tokens))
             if cell_text:
                 texts.append(cell_text)
         if texts:

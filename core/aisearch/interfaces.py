@@ -197,13 +197,6 @@ class SourceConnector(Component):
         slower. Skip a page whose cleaned body is empty. Must not raise for one bad page:
         log its id and carry on."""
 
-    async def iter_document_ids(self, site: SiteRef) -> AsyncIterator[str]:
-        """Yield the ids of every document currently in the source, for deletion detection
-        by periodic full comparison (Phase 4 connectors). Default: derive from
-        ``iter_documents``; override when the source can list ids cheaply."""
-        async for document in self.iter_documents(site):
-            yield document.id
-
     @abstractmethod
     async def health(self) -> DependencyStatus:
         """Whether the source is reachable. Never raise."""

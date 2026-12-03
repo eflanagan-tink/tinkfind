@@ -45,6 +45,7 @@ from urllib.parse import quote
 import httpx
 
 from aisearch.config import Settings
+from aisearch.db import utcnow
 from aisearch.errors import IndexMismatchError, UnavailableError
 from aisearch.interfaces import (
     GenerationClosedError,
@@ -54,6 +55,8 @@ from aisearch.interfaces import (
 )
 from aisearch.logconfig import get_logger
 from aisearch.models import (
+    DEFAULT_LOCALE,
+    SUPPORTED_LOCALES,
     Chunk,
     DependencyStatus,
     GenerationState,
@@ -67,21 +70,16 @@ log = get_logger(__name__)
 
 SCHEMA_VERSION = 1
 _SOURCE_FIELDS = ["doc_id", "ordinal", "text", "url", "title", "locale", "type"]
-_LANGUAGES = {"fr": "fr", "en": "en"}
 _MAX_NUM_CANDIDATES = 10_000
 
 
 def _language(locale: str) -> str:
-    return _LANGUAGES.get(locale, "en")
+    return locale if locale in SUPPORTED_LOCALES else DEFAULT_LOCALE
 
 
 def _iso(moment: datetime) -> str:
     """RFC 3339 UTC with milliseconds (the precision of an Elasticsearch ``date``)."""
     return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
 
 
 def index_name(alias: str, model_version: str) -> str:
@@ -232,7 +230,7 @@ class ElasticsearchIndexBackend(IndexBackend):
         shards: int = 1,
         replicas: int = 0,
         health_timeout: float = 2.0,
-        clock: Callable[[], datetime] = _now,
+        clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._client = client
         self._shards = shards

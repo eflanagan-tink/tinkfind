@@ -9,11 +9,13 @@ a ``TBD`` of the governance table. The day is the UTC day.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import date
+
+from aisearch.db import utcnow
 
 
 def _utc_today() -> date:
-    return datetime.now(UTC).date()
+    return utcnow().date()
 
 
 class TokenBudget:

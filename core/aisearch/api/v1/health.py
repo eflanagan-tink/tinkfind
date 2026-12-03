@@ -8,7 +8,6 @@ from fastapi.responses import JSONResponse
 
 from aisearch.api.deps import ServicesDep
 from aisearch.api.schemas import Health
-from aisearch.health import check_health
 
 router = APIRouter(tags=["Operations"])
 
@@ -21,7 +20,7 @@ router = APIRouter(tags=["Operations"])
     summary="Liveness and dependency status",
 )
 async def get_health(services: ServicesDep) -> JSONResponse:
-    health = await check_health(services)
+    health = (await services.health_monitor.report()).health
     return JSONResponse(
         health.model_dump(mode="json", exclude_none=True),
         status_code=503 if health.status == "down" else 200,

@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from aisearch.errors import PROBLEM_URN_PREFIX, AppError
 from aisearch.models import (
     DependencyStatus,
     DocumentId,
@@ -40,6 +41,45 @@ class Problem(BaseModel):
     instance: str | None = None
     request_id: str | None = None
     errors: list[ProblemField] | None = None
+
+    @classmethod
+    def of(
+        cls,
+        slug: str,
+        title: str,
+        status: int,
+        *,
+        detail: str | None = None,
+        instance: str | None = None,
+        request_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> Problem:
+        """The one constructor: ``slug`` becomes the type ``urn:tink:ai-search:problem:<slug>``;
+        ``extra`` members (``errors``) are carried as they are."""
+        return cls(
+            type=f"{PROBLEM_URN_PREFIX}{slug}",
+            title=title,
+            status=status,
+            detail=detail or None,
+            instance=instance,
+            request_id=request_id,
+            **(extra or {}),
+        )
+
+    @classmethod
+    def from_error(
+        cls, exc: AppError, *, instance: str | None = None, request_id: str | None = None
+    ) -> Problem:
+        """The problem that reports ``exc``."""
+        return cls.of(
+            exc.slug,
+            exc.title,
+            exc.status,
+            detail=exc.detail,
+            instance=instance,
+            request_id=request_id,
+            extra=exc.extra,
+        )
 
 
 # --- Documents ---

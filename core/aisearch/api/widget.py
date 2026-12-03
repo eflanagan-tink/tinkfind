@@ -24,41 +24,29 @@ import asyncio
 import hashlib
 import json
 import re
-import time
-from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Request, Response
-from sqlalchemy.orm import Session, sessionmaker
 
-from aisearch.db import session_scope
+from aisearch.api.origins import OriginPolicy
 from aisearch.errors import NotFoundError
-from aisearch.tenants.domains import host_allowed, origin_host
-from aisearch.tenants.service import TenantService
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.js$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$")
 REVALIDATE = "public, max-age=300, must-revalidate"
 IMMUTABLE = "public, max-age=31536000, immutable"
-ORIGINS_TTL_SECONDS = 60.0
 
 
 class WidgetAssets:
-    """The widget directory and the answer to "may this Origin load it?"."""
+    """The widget directory and the origin policy that says who may load it."""
 
-    def __init__(
-        self,
-        root: Path,
-        session_factory: sessionmaker[Session],
-        *,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
+    def __init__(self, root: Path, origins: OriginPolicy) -> None:
         self.root = root.resolve()
         self.version = self._read_version()
-        self._session_factory = session_factory
-        self._clock = clock
-        self._domains: list[str] = []
-        self._loaded_at: float | None = None
+        self.origins = origins
+        self._files: dict[
+            Path, tuple[tuple[int, int], bytes, str]
+        ] = {}  # path -> stamp, body, etag
 
     def _read_version(self) -> str | None:
         try:
@@ -79,24 +67,20 @@ class WidgetAssets:
             return None
         return path
 
-    def _load_domains(self) -> list[str]:
-        with session_scope(self._session_factory) as session:
-            return [
-                domain
-                for tenant in TenantService(session).list_tenants()
-                if tenant.enabled
-                for domain in tenant.allowed_domains
-            ]
+    def _content(self, path: Path) -> tuple[bytes, str]:
+        """The body and ETag of ``path``, read and hashed again only when the file changed (its
+        modification time or size). Blocking: call it in a thread."""
+        info = path.stat()
+        stamp = (info.st_mtime_ns, info.st_size)
+        cached = self._files.get(path)
+        if cached is None or cached[0] != stamp:
+            body = path.read_bytes()
+            cached = (stamp, body, f'"{hashlib.sha256(body).hexdigest()[:20]}"')
+            self._files[path] = cached
+        return cached[1], cached[2]
 
-    async def origin_allowed(self, origin: str | None) -> bool:
-        host = origin_host(origin)
-        if host is None:
-            return False
-        now = self._clock()
-        if self._loaded_at is None or now - self._loaded_at > ORIGINS_TTL_SECONDS:
-            self._domains = await asyncio.to_thread(self._load_domains)
-            self._loaded_at = now
-        return host_allowed(host, self._domains)
+    async def content(self, path: Path) -> tuple[bytes, str]:
+        return await asyncio.to_thread(self._content, path)
 
 
 router = APIRouter(include_in_schema=False)
@@ -109,8 +93,7 @@ async def _serve(request: Request, name: str, version: str | None) -> Response:
     path = assets.locate(name)
     if path is None:
         raise NotFoundError()
-    body = await asyncio.to_thread(path.read_bytes)
-    etag = f'"{hashlib.sha256(body).hexdigest()[:20]}"'
+    body, etag = await assets.content(path)
     headers = {
         "Cache-Control": IMMUTABLE if version else REVALIDATE,
         "ETag": etag,
@@ -118,7 +101,7 @@ async def _serve(request: Request, name: str, version: str | None) -> Response:
         "Vary": "Origin",
     }
     origin = request.headers.get("origin")
-    if origin and await assets.origin_allowed(origin):
+    if origin and await assets.origins.allows(origin):
         headers["Access-Control-Allow-Origin"] = origin
     sent = {
         t.strip().removeprefix("W/") for t in request.headers.get("if-none-match", "").split(",")

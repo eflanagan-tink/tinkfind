@@ -24,6 +24,7 @@ from html import escape
 from typing import Final
 
 from fastapi import APIRouter, Request, Response
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse
 
 from aisearch.api.deps import ServicesDep
@@ -165,10 +166,12 @@ def render_page(slug: str, name: str, *, host_note: str | None) -> str:
 
 @router.get("/demo/{site_slug}")
 async def demo(site_slug: str, request: Request, services: ServicesDep) -> Response:
-    with session_scope(services.session_factory) as session:
-        tenant = TenantService(session).get_tenant(site_slug)  # 404 problem+json if unknown
-        name, slug = tenant.name, tenant.slug
-        domains = list(tenant.allowed_domains)
+    def load() -> tuple[str, str, list[str]]:
+        with session_scope(services.session_factory) as session:
+            tenant = TenantService(session).get_tenant(site_slug)  # 404 problem+json if unknown
+            return tenant.name, tenant.slug, list(tenant.allowed_domains)
+
+    name, slug, domains = await run_in_threadpool(load)
 
     host = request.url.hostname
     host_note = None

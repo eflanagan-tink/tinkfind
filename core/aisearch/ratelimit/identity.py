@@ -13,8 +13,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Literal
+
+from aisearch.db import utcnow
 
 UNKNOWN_ADDRESS = "unknown"
 
@@ -51,7 +53,7 @@ class VisitorHasher:
         self._secret = secret
 
     def visitor_key(self, tenant_id: str, address: str, now: datetime | None = None) -> str:
-        day = (now or datetime.now(UTC)).strftime("%Y-%m-%d")
+        day = (now or utcnow()).strftime("%Y-%m-%d")
         daily_salt = hmac.new(self._secret, day.encode(), hashlib.sha256).digest()
         digest = hashlib.sha256(daily_salt + f"{tenant_id}|{address}".encode()).hexdigest()
         return f"v:{tenant_id}:{digest[:32]}"

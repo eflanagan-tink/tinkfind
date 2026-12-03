@@ -26,7 +26,6 @@ from aisearch.api.schemas import (
     BulkResult,
     DeleteResult,
     Problem,
-    ProblemField,
     ReindexResult,
     RejectedDocument,
 )
@@ -88,16 +87,6 @@ def prepare(document: Document, site: SiteRef, *, prefix: str = "") -> _Prepared
             [{"pointer": f"{prefix}/body", "detail": "The body is empty after cleaning."}]
         )
     return _Prepared(document, title, texts)
-
-
-def _problem(exc: ValidationProblem) -> Problem:
-    return Problem(
-        type=exc.type_uri,
-        title=exc.title,
-        status=exc.status,
-        detail=exc.detail,
-        errors=[ProblemField(**error) for error in exc.extra["errors"]],
-    )
 
 
 class IngestionService:
@@ -173,11 +162,15 @@ class IngestionService:
                     ]
                 )
                 rejected.append(
-                    RejectedDocument(index=position, id=document_id, problem=_problem(problem))
+                    RejectedDocument(
+                        index=position, id=document_id, problem=Problem.from_error(problem)
+                    )
                 )
             except DocumentRejected as exc:
                 rejected.append(
-                    RejectedDocument(index=position, id=document_id, problem=_problem(exc))
+                    RejectedDocument(
+                        index=position, id=document_id, problem=Problem.from_error(exc)
+                    )
                 )
 
         if ready:

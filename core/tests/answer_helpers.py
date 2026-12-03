@@ -216,7 +216,7 @@ def install(app: FastAPI, retrieval: FakeRetrieval | None = None) -> FakeRetriev
 
 
 def register_llm(provider: Callable[[Settings], LLMProvider]) -> None:
-    registry.register("llm_provider", "fake", provider)
+    registry.LLM_PROVIDERS["fake"] = provider
 
 
 def parse_sse(body: str) -> list[tuple[str, dict[str, Any]]]:

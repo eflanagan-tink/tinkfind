@@ -16,7 +16,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -31,6 +31,16 @@ from pydantic import (
 # --- Scalars of the contract ---
 
 Locale = Literal["fr", "en"]
+SUPPORTED_LOCALES: tuple[str, ...] = get_args(Locale)  # the one list; everything else derives
+DEFAULT_LOCALE: Locale = (
+    "en"  # the analyzer and the no-answer text of a locale with none of its own
+)
+# Said in place of a summary when the model finds no answer in the pages (one text per locale).
+NO_ANSWER_TEXT: dict[str, str] = {
+    "fr": "Les pages du site ne contiennent pas de réponse à cette question. "
+    "Consultez les résultats.",
+    "en": "The pages of this site do not contain an answer to this question. See the results.",
+}
 DocumentId = Annotated[
     str, StringConstraints(pattern=r"^[A-Za-z0-9._~-]{1,128}:[a-z]{2}$", max_length=131)
 ]

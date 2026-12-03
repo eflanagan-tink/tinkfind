@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from aisearch import registry
 from aisearch.config import Settings
 from aisearch.db import make_engine, make_session_factory
+from aisearch.embedcache import QueryVectorCache
+from aisearch.health import HealthMonitor
 from aisearch.interfaces import Embedder, IndexBackend, LLMProvider, RateLimiter, Reranker
 from aisearch.llm.budget import TokenBudget
 from aisearch.metrics import Metrics
@@ -28,12 +30,14 @@ class Services:
     llm: LLMProvider
     limiter: RateLimiter
     policy: RateLimitPolicy
+    llm_budget: TokenBudget  # daily LLM tokens used per site (in memory, per process)
+    query_vectors: QueryVectorCache = field(default_factory=QueryVectorCache)
     metrics: Metrics = field(default_factory=Metrics)
 
     @cached_property
-    def llm_budget(self) -> TokenBudget:
-        """Daily LLM tokens used per site (in memory, per process)."""
-        return TokenBudget(self.settings.llm_daily_token_budget_per_site)
+    def health_monitor(self) -> HealthMonitor:
+        """Dependency probes, shared by the health, readiness and metrics endpoints."""
+        return HealthMonitor(self, ttl=self.settings.health_cache_seconds)
 
     @cached_property
     def embedder(self) -> Embedder:
@@ -71,4 +75,5 @@ def build_services(settings: Settings) -> Services:
         llm=registry.create_llm_provider(settings),
         limiter=limiter,
         policy=RateLimitPolicy(limiter, VisitorHasher(salt), settings),
+        llm_budget=TokenBudget(settings.llm_daily_token_budget_per_site),
     )

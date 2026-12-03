@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from aisearch.api.deps import ServicesDep
 from aisearch.db import session_scope, utcnow
 from aisearch.errors import UnauthorizedError
+from aisearch.models import SUPPORTED_LOCALES
 from aisearch.services import Services
 from aisearch.tenants.keys import KeyKind
 from aisearch.tenants.models import ApiKey, Tenant
@@ -65,7 +66,7 @@ class TenantCreate(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=200)]
     slug: str | None = None
     allowed_domains: list[str] = Field(default_factory=list)
-    locales: list[str] = Field(default_factory=lambda: ["fr", "en"])
+    locales: list[str] = Field(default_factory=lambda: list(SUPPORTED_LOCALES))
     issue_public_key: bool = False
 
 

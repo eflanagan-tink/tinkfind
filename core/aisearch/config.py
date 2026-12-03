@@ -43,14 +43,14 @@ class Settings(BaseSettings):
     reranker: str = "none"
     llm_provider: str = "stub"
     rate_limiter: str = "memory"
-    source_connector: str = "sitemap"
 
-    # Sitemap crawler (the "sitemap" source connector; the crawl CLI takes the same as options).
+    # Sitemap crawler (the crawl CLI's options override these). Unset: the crawler's own default
+    # (aisearch.connectors.sitemap.CrawlConfig and fetch.FetchConfig), which is not repeated here.
     crawler_base_url: str | None = None
     crawler_allowed_hosts: str = ""  # comma-separated, besides the base URL's host
-    crawler_max_pages: int = 5000
-    crawler_concurrency: int = 4
-    crawler_delay_seconds: float = 0.5
+    crawler_max_pages: int | None = None
+    crawler_concurrency: int | None = None
+    crawler_delay_seconds: float | None = None
 
     # Elasticsearch (used by the elasticsearch index backend).
     elasticsearch_url: str = "http://127.0.0.1:9200"
@@ -91,6 +91,8 @@ class Settings(BaseSettings):
 
     # Health probes give up after this long so /v1/health itself stays fast.
     health_timeout_seconds: float = 2.0
+    # The probes' result is shared by the health, readiness and metrics endpoints this long.
+    health_cache_seconds: float = 5.0
 
     # Limits (docs/governance.md section 4; proposals to calibrate on real traffic).
     rate_limit_tenant_search_per_minute: int = 300
@@ -102,8 +104,11 @@ class Settings(BaseSettings):
     # Secret mixed into the daily-rotating hash of visitor IPs. Unset: random per process.
     rate_limit_salt: SecretStr | None = None
 
-    # Largest accepted request body (openapi.yaml: 413 over 16 MiB).
+    # Largest accepted request body (openapi.yaml: 413 over 16 MiB). Only the routes that carry
+    # documents (PUT /v1/documents/{id}, POST /v1/documents:bulk) get that much; every other route
+    # takes at most max_small_body_bytes (a search or answer request is a few hundred bytes).
     max_body_bytes: int = 16 * 1024 * 1024
+    max_small_body_bytes: int = 64 * 1024
 
     @property
     def is_local(self) -> bool:

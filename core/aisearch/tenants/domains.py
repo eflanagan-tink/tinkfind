@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from collections.abc import Iterable
+
+from aisearch.extract.urls import host_of, normalize_url
 
 _LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 _HOST = re.compile(rf"^({_LABEL}\.)*{_LABEL}$")
@@ -16,7 +18,7 @@ def normalize_domain(value: str) -> str:
     Tolerates a pasted URL (scheme, port and path are dropped). Raises ``ValueError``."""
     text = value.strip().lower()
     if "://" in text:
-        text = urlparse(text).hostname or ""
+        text = host_of(text)
     wildcard = text.startswith("*.")
     host = text[2:] if wildcard else text
     host = host.rstrip(".")
@@ -28,15 +30,11 @@ def normalize_domain(value: str) -> str:
 def origin_host(origin: str | None) -> str | None:
     """Host of an ``Origin`` or ``Referer`` header value, lower-cased; None if unusable
     (absent, the literal ``null``, or not an http(s) URL)."""
-    if not origin:
-        return None
-    parsed = urlparse(origin.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return None
-    return parsed.hostname.lower().rstrip(".")
+    url = normalize_url(origin) if origin else None  # None unless an absolute http(s) URL
+    return host_of(url).rstrip(".") or None if url else None
 
 
-def host_allowed(host: str | None, allowed_domains: list[str]) -> bool:
+def host_allowed(host: str | None, allowed_domains: Iterable[str]) -> bool:
     if not host:
         return False
     for entry in allowed_domains:

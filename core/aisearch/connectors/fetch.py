@@ -9,13 +9,10 @@ following so every hop is checked against the allowed hosts and robots.txt.
 from __future__ import annotations
 
 import asyncio
-import random
 import time
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import httpx
@@ -23,6 +20,7 @@ import httpx
 from aisearch.connectors.robots import AGENT_NAME, RobotsRules
 from aisearch.extract.urls import host_of, normalize_url
 from aisearch.logconfig import get_logger
+from aisearch.net import backoff_delay, retry_after_seconds
 
 log = get_logger(__name__)
 
@@ -192,16 +190,16 @@ class Fetcher:
             else:
                 if response.status not in _RETRY_STATUSES or attempt >= self.config.max_retries:
                     return response, location
-                retry_after = _retry_after(response.headers)
-            await asyncio.sleep(self._backoff(attempt, retry_after))
+                retry_after = retry_after_seconds(response.headers)
+            await asyncio.sleep(
+                backoff_delay(
+                    attempt,
+                    base=self.config.backoff_seconds,
+                    cap=self.config.max_backoff_seconds,
+                    retry_after=retry_after,
+                )
+            )
         raise AssertionError("unreachable")  # pragma: no cover
-
-    def _backoff(self, attempt: int, retry_after: float | None) -> float:
-        delay = self.config.backoff_seconds * (2**attempt)
-        if retry_after is not None:
-            delay = max(delay, retry_after)
-        delay = min(delay, self.config.max_backoff_seconds)
-        return delay + random.uniform(0, delay * 0.1)  # noqa: S311 - jitter, not security
 
     async def _once(
         self,
@@ -251,22 +249,6 @@ class Fetcher:
 
 def _product(user_agent: str) -> str:
     return user_agent.split("/", 1)[0].strip().lower()
-
-
-def _retry_after(headers: httpx.Headers) -> float | None:
-    value = headers.get("retry-after")
-    if not value:
-        return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        try:
-            moment = parsedate_to_datetime(value)
-        except (TypeError, ValueError):
-            return None
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=UTC)
-        return max(0.0, (moment - datetime.now(UTC)).total_seconds())
 
 
 def gunzip(data: bytes, limit: int) -> bytes:

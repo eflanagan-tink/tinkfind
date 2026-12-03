@@ -304,3 +304,36 @@ async def test_search_on_a_site_with_no_documents_is_an_empty_page(
         "/v1/search", json={"query": "billet", "locale": "fr"}, headers=bearer(tenant.secret)
     )
     assert response.json() == {"hits": [], "next_cursor": None}
+
+
+async def test_only_the_document_routes_take_a_large_body(
+    client: httpx.AsyncClient, tenant: TenantKeys
+) -> None:
+    headers = bearer(tenant.secret) | {"Content-Type": "application/json"}
+    big = b" " * (100 * 1024)  # over the 64 KiB of the other routes, far under the 16 MiB
+
+    search = await client.post("/v1/search", content=big, headers=headers)
+    assert search.status_code == 413
+    assert search.headers["content-type"].startswith("application/problem+json")
+    assert search.json()["type"] == "urn:tink:ai-search:problem:payload-too-large"
+    assert search.json()["instance"] == "/v1/search"
+    assert "64 KiB" in search.json()["detail"]
+
+    for method, path in (("POST", "/v1/documents:bulk"), ("PUT", "/v1/documents/123%3Afr")):
+        response = await client.request(method, path, content=big, headers=headers)
+        assert response.status_code != 413, path  # refused as a body, not for its size
+
+    async def stream() -> AsyncIterator[bytes]:
+        for _ in range(100):
+            yield b" " * 1024  # no Content-Length with a generator body
+
+    chunked = await client.post("/v1/search", content=stream(), headers=headers)
+    assert chunked.status_code == 413
+
+
+def test_the_large_body_routes_are_real_routes(app: FastAPI) -> None:
+    from aisearch.api.v1.documents import LARGE_BODY_ROUTES
+
+    paths = app.openapi()["paths"]
+    for method, path in LARGE_BODY_ROUTES:
+        assert method.lower() in paths[path], (method, path)

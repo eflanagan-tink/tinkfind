@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import httpx
 from fastapi import FastAPI
 
+from aisearch.app import create_app
+from aisearch.config import Settings
 from aisearch.models import DependencyStatus
 from tests.conftest import FakeIndex, services_of
 
@@ -72,3 +76,23 @@ async def test_platform_endpoints(client: httpx.AsyncClient) -> None:
     assert 'route="unmatched",status="404"' in metrics.text
     assert "123:fr" not in metrics.text
     assert "123%3Afr" not in metrics.text
+
+
+async def test_probes_are_shared_by_every_health_endpoint_for_the_cache_time(
+    make_settings: Callable[..., Settings], make_client: Callable[..., httpx.AsyncClient]
+) -> None:
+    app = create_app(make_settings(health_cache_seconds=60))
+    llm = services_of(app).llm
+    probes = 0
+    probe = llm.health
+
+    async def counting() -> DependencyStatus:
+        nonlocal probes
+        probes += 1
+        return await probe()
+
+    llm.health = counting  # type: ignore[method-assign]
+    async with make_client(app) as client:
+        for path in ("/health", "/ready", "/v1/health", "/metrics", "/health"):
+            assert (await client.get(path)).status_code == 200
+    assert probes == 1

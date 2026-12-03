@@ -30,10 +30,14 @@ _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
 def make_snippet(text: str, query: str, *, max_chars: int = SNIPPET_CHARS) -> str:
     """A plain-text excerpt of ``text`` of at most ``max_chars`` characters, starting at the
     sentence that shares the most words with ``query`` (the first one if none does)."""
+    return _snippet(text, frozenset(content_tokens(query)), max_chars)
+
+
+def _snippet(text: str, terms: frozenset[str], max_chars: int) -> str:
+    """:func:`make_snippet` for query terms that are already folded."""
     flat = " ".join(text.split())
     if len(flat) <= max_chars:
         return flat
-    terms = set(content_tokens(query))
     sentences = _SENTENCE_END.split(flat)
     scores = [len(terms.intersection(tokenize(s))) for s in sentences]
     start = scores.index(max(scores))
@@ -59,28 +63,44 @@ def make_snippet(text: str, query: str, *, max_chars: int = SNIPPET_CHARS) -> st
     return ("… " if begin else "") + " ".join(out) + " …"
 
 
-def collapse_to_hits(passages: Sequence[Passage], query: str) -> list[Hit]:
-    """One hit per document, in the order of its best-ranked passage, which supplies the snippet.
-
-    ``score`` is the passage score divided by the best passage score of ``passages``, so the
-    top hit is 1.0 and the others fall between 0 and 1 (openapi.yaml: normalised to 0..1
+def rank_documents(passages: Sequence[Passage]) -> list[tuple[Passage, float]]:
+    """One entry per document, in the order of its best-ranked passage: that passage and its
+    score, which is the passage score divided by the best passage score of ``passages``, so the
+    top document is 1.0 and the others fall between 0 and 1 (openapi.yaml: normalised to 0..1
     within one response)."""
     best: dict[str, Passage] = {}
     for passage in passages:  # best first: the first passage of a document is its best
         best.setdefault(passage.document_id, passage)
     top = max((p.score for p in best.values()), default=0.0)
     return [
+        (p, round(min(max(p.score / top, 0.0), 1.0), 4) if top > 0 else 0.0) for p in best.values()
+    ]
+
+
+def build_hits(ranked: Sequence[tuple[Passage, float]], query: str) -> list[Hit]:
+    """The hits of ranked documents; the best passage supplies the snippet. Snippets are the
+    costly part, so callers slice ``ranked`` to the page they return first."""
+    terms = frozenset(content_tokens(query))
+    return [
         Hit(
             id=p.document_id,
             url=p.url,
             title=p.title,
-            snippet=make_snippet(p.text, query),
-            score=round(min(max(p.score / top, 0.0), 1.0), 4) if top > 0 else 0.0,
+            snippet=_snippet(p.text, terms, SNIPPET_CHARS),
+            score=score,
             type=p.type,
             locale=p.locale,
         )
-        for p in best.values()
+        for p, score in ranked
     ]
+
+
+def collapse_to_hits(
+    passages: Sequence[Passage], query: str, *, limit: int | None = None
+) -> list[Hit]:
+    """One hit per document (at most ``limit``), best first: :func:`rank_documents` then
+    :func:`build_hits`."""
+    return build_hits(rank_documents(passages)[:limit], query)
 
 
 # --- cursor ---
@@ -145,9 +165,11 @@ async def search(
     )
     # Ranking is recomputed per page (stateless cursor), always at full depth so the scores,
     # normalised against the best hit, stay the same from page to page.
-    hits = collapse_to_hits(passages, request.query)[:MAX_HITS]
+    ranked = rank_documents(passages)[:MAX_HITS]
     if not request.cursor:  # a "show more" page is not a new query
-        services.metrics.record_query("search", request.locale, len(hits))
+        services.metrics.record_query("search", request.locale, len(ranked))
     end = offset + request.limit
-    next_cursor = encode_cursor(site, request, end, now=moment) if end < len(hits) else None
-    return SearchResponse(hits=hits[offset:end], next_cursor=next_cursor)
+    next_cursor = encode_cursor(site, request, end, now=moment) if end < len(ranked) else None
+    return SearchResponse(
+        hits=build_hits(ranked[offset:end], request.query), next_cursor=next_cursor
+    )

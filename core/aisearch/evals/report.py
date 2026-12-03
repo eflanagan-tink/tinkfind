@@ -7,11 +7,11 @@ Every metric is computed per repeat, then reported as the mean over repeats with
 
 from __future__ import annotations
 
-import datetime as dt
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+from aisearch.db import utcnow
 from aisearch.evals import HARNESS_VERSION
 from aisearch.evals.client import AnswerOutcome
 from aisearch.evals.metrics import (
@@ -28,6 +28,7 @@ from aisearch.evals.metrics import (
 )
 from aisearch.evals.runner import SEARCH_DEPTH, RowResult, Run, llm_called
 from aisearch.evals.schema import Query
+from aisearch.models import SUPPORTED_LOCALES
 
 # name -> unit. The order is the order of the printed table.
 METRICS: dict[str, str] = {
@@ -43,7 +44,6 @@ METRICS: dict[str, str] = {
     "cost_per_answer_usd": "usd",
     "cost_per_answer_p95_usd": "usd",
 }
-LOCALES = ("fr", "en")
 
 
 @dataclass(frozen=True)
@@ -227,7 +227,7 @@ def build_report(
     skipped_examples: int,
 ) -> dict[str, Any]:
     """The JSON report, without the targets section (added by the caller)."""
-    present = [loc for loc in LOCALES if any(q.locale == loc for q in queries)]
+    present = [loc for loc in SUPPORTED_LOCALES if any(q.locale == loc for q in queries)]
     scopes: dict[str, list[list[RowResult]]] = {
         loc: [[r for r in rows if r.query.locale == loc] for rows in run.repeats] for loc in present
     }
@@ -278,7 +278,7 @@ def build_report(
     sources = Counter(q.source or "unknown" for q in queries)
     return {
         "harness_version": HARNESS_VERSION,
-        "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "generated_at": utcnow().isoformat(timespec="seconds"),
         "core_url": core_url,
         "core_health": run.health,
         "queries_file": queries_file,

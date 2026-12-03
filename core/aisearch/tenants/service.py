@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from aisearch.db import utcnow
 from aisearch.errors import AppError, NotFoundError, ValidationProblem
+from aisearch.models import SUPPORTED_LOCALES
 from aisearch.tenants.domains import normalize_domain
 from aisearch.tenants.keys import (
     GeneratedKey,
@@ -23,7 +24,6 @@ from aisearch.tenants.keys import (
 )
 from aisearch.tenants.models import ApiKey, Tenant
 
-SUPPORTED_LOCALES = ("fr", "en")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
 
@@ -93,6 +93,12 @@ class TenantService:
 
     def list_tenants(self) -> list[Tenant]:
         return list(self.session.scalars(select(Tenant).order_by(Tenant.created_at, Tenant.id)))
+
+    def enabled_domains(self) -> frozenset[str]:
+        """The registered domains of every enabled site (entries as stored; ``*.`` for
+        subdomains). Reads the one column, not the tenants."""
+        rows = self.session.scalars(select(Tenant.allowed_domains).where(Tenant.enabled.is_(True)))
+        return frozenset(domain for domains in rows for domain in domains)
 
     def get_tenant(self, ref: str) -> Tenant:
         """Look up by id (``ten_...``) or slug."""

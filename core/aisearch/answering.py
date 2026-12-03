@@ -28,7 +28,6 @@ never leaves Tink hosting. Nothing here logs the query.
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -37,10 +36,12 @@ from pydantic import BaseModel
 
 from aisearch.api.schemas import AnswerRequest, Problem
 from aisearch.auth import Principal
-from aisearch.errors import PROBLEM_URN_PREFIX, AppError, UnavailableError
+from aisearch.errors import AppError, UnavailableError
 from aisearch.interfaces import LLMError, LLMTimeoutError
 from aisearch.logconfig import get_logger
 from aisearch.models import (
+    DEFAULT_LOCALE,
+    NO_ANSWER_TEXT,
     AnswerCitationEvent,
     AnswerDeclinedEvent,
     AnswerDoneEvent,
@@ -56,60 +57,14 @@ from aisearch.models import (
     SiteRef,
 )
 from aisearch.redaction import redact_query
+from aisearch.searching import collapse_to_hits
 from aisearch.services import Services
 
 log = get_logger(__name__)
 
-# Another work item implements retrieval with this signature (hybrid search, fusion, rerank).
+# The signature of aisearch.retrieval.retrieve (hybrid search, fusion, rerank).
 Retrieve = Callable[[Services, SiteRef, RetrievalQuery], Awaitable[list[Passage]]]
 SseEvent = tuple[str, BaseModel]  # (event name, payload)
-
-NO_ANSWER_TEXT = {
-    "fr": "Les pages du site ne contiennent pas de réponse à cette question. "
-    "Consultez les résultats.",
-    "en": "The pages of this site do not contain an answer to this question. See the results.",
-}
-SNIPPET_CHARS = 300
-
-
-def site_of(principal: Principal) -> SiteRef:
-    return SiteRef(
-        tenant_id=principal.tenant_id,
-        slug=principal.slug,
-        index_alias=principal.index_alias,
-        locales=principal.locales,
-    )
-
-
-def passages_to_hits(passages: list[Passage], limit: int) -> list[Hit]:
-    """One hit per document, in retrieval order, the first (best) passage supplying the snippet.
-    Scores are rescaled to 0..1 by the best one: raw BM25, cosine and fused scores are not on
-    the contract's scale."""
-    best = max((p.score for p in passages), default=0.0)
-    hits: list[Hit] = []
-    seen: set[str] = set()
-    for passage in passages:
-        if passage.document_id in seen:
-            continue
-        seen.add(passage.document_id)
-        snippet = re.sub(r"\s+", " ", passage.text).strip()
-        if len(snippet) > SNIPPET_CHARS:
-            snippet = snippet[:SNIPPET_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "…"
-        score = min(1.0, max(0.0, passage.score / best)) if best > 0 else 0.0
-        hits.append(
-            Hit(
-                id=passage.document_id,
-                url=passage.url,
-                title=passage.title,
-                snippet=snippet,
-                score=round(score, 4),
-                type=passage.type,
-                locale=passage.locale,
-            )
-        )
-        if len(hits) == limit:
-            break
-    return hits
 
 
 @dataclass
@@ -119,6 +74,7 @@ class PreparedAnswer:
     services: Services
     site: SiteRef
     locale: str
+    model: str | None  # the site's model override; None means the provider's default
     hits: list[Hit]
     passages: list[Passage]  # only passages of documents in ``hits``
     llm_query: str | None  # redacted
@@ -134,7 +90,7 @@ async def prepare_answer(
     *,
     request_id: str | None = None,
 ) -> PreparedAnswer:
-    site = site_of(principal)
+    site = principal.site
     filters = body.filters
     query = RetrievalQuery(
         text=body.query,
@@ -151,7 +107,7 @@ async def prepare_answer(
         log.error("answer_retrieval_failed", error_type=type(exc).__name__)
         raise UnavailableError("Search is temporarily unavailable.") from exc
 
-    hits = passages_to_hits(retrieved, body.limit)
+    hits = collapse_to_hits(retrieved, body.query, limit=body.limit)
     services.metrics.record_query("answer", body.locale, len(hits))
     hit_ids = {hit.id for hit in hits}
     passages = [p for p in retrieved if p.document_id in hit_ids]
@@ -176,6 +132,7 @@ async def prepare_answer(
         services=services,
         site=site,
         locale=body.locale,
+        model=settings.llm_site_models.get(site.slug),
         hits=hits,
         passages=passages,
         llm_query=llm_query,
@@ -216,7 +173,13 @@ async def stream_answer_events(prepared: PreparedAnswer) -> AsyncIterator[SseEve
             except Exception as exc:  # a bug, not an LLM failure: the stream has started
                 log.error("answer_failed", error_type=type(exc).__name__, exc_info=exc)
                 run.outcome = "error"
-                yield "error", _error_problem(prepared.request_id)
+                yield (
+                    "error",
+                    Problem.from_error(
+                        AppError("The answer could not be completed."),
+                        request_id=prepared.request_id,
+                    ),
+                )
                 return
         run.outcome = "done"
         yield "done", AnswerDoneEvent(degraded=run.reason is not None, reason=run.reason)
@@ -236,7 +199,7 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
         query=prepared.llm_query,
         locale=prepared.locale,
         passages=tuple(prepared.passages),
-        model=settings.llm_site_models.get(prepared.site.slug),
+        model=prepared.model,
     )
     iterator = services.llm.stream_answer(request).__aiter__()
     call_started = loop.time()
@@ -288,7 +251,7 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
                     )
             elif isinstance(event, AnswerDeclinedEvent):
                 run.declined = True
-                text = NO_ANSWER_TEXT.get(prepared.locale, NO_ANSWER_TEXT["en"])
+                text = NO_ANSWER_TEXT.get(prepared.locale, NO_ANSWER_TEXT[DEFAULT_LOCALE])
                 run.summary_events += 1
                 yield "summary.delta", AnswerSummaryDeltaEvent(text=text)
     finally:
@@ -299,16 +262,6 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
     if run.summary_events and not run.declined and run.citations == 0:
         # A summary nobody can verify is never shown (governance section 5).
         run.reason = "output_rejected"
-
-
-def _error_problem(request_id: str | None) -> Problem:
-    return Problem(
-        type=f"{PROBLEM_URN_PREFIX}internal-error",
-        title="Internal error",
-        status=500,
-        detail="The answer could not be completed.",
-        request_id=request_id,
-    )
 
 
 def cost_usd(services: Services, usage: AnswerUsageEvent) -> float:
@@ -345,7 +298,7 @@ def _record(prepared: PreparedAnswer, run: _Run, started: float) -> None:
         "answer",
         tenant_id=prepared.site.tenant_id,
         provider=llm.name,
-        model=services.settings.llm_site_models.get(prepared.site.slug, llm.model),
+        model=prepared.model or llm.model,
         prompt_version=llm.prompt_version,
         locale=prepared.locale,
         hits=len(prepared.hits),
@@ -366,12 +319,9 @@ def _record(prepared: PreparedAnswer, run: _Run, started: float) -> None:
 
 
 __all__ = [
-    "NO_ANSWER_TEXT",
     "PreparedAnswer",
     "Retrieve",
     "SseEvent",
-    "passages_to_hits",
     "prepare_answer",
-    "site_of",
     "stream_answer_events",
 ]

@@ -35,10 +35,6 @@ class AppError(Exception):
         self.headers = headers or {}
         self.extra = extra or {}
 
-    @property
-    def type_uri(self) -> str:
-        return f"{PROBLEM_URN_PREFIX}{self.slug}"
-
 
 class BadRequestError(AppError):
     status, slug, title = 400, "bad-request", "Bad request"
@@ -82,15 +78,6 @@ class RateLimitedError(AppError):
 
     def __init__(self, detail: str, retry_after: int) -> None:
         super().__init__(detail, headers={"Retry-After": str(max(1, retry_after))})
-
-
-class NotImplementedYetError(AppError):
-    """Endpoint registered and authenticated, behaviour not built yet (foundation stage)."""
-
-    status, slug, title = 501, "not-implemented", "Not implemented"
-
-    def __init__(self, operation: str) -> None:
-        super().__init__(f"{operation} is not implemented yet.")
 
 
 class UnavailableError(AppError):
