@@ -44,12 +44,13 @@ class Settings(BaseSettings):
     llm_provider: str = "stub"
     rate_limiter: str = "memory"
 
-    # Sitemap crawler (the "sitemap" source connector; the crawl CLI takes the same as options).
+    # Sitemap crawler (the crawl CLI's options override these). Unset: the crawler's own default
+    # (aisearch.connectors.sitemap.CrawlConfig and fetch.FetchConfig), which is not repeated here.
     crawler_base_url: str | None = None
     crawler_allowed_hosts: str = ""  # comma-separated, besides the base URL's host
-    crawler_max_pages: int = 5000
-    crawler_concurrency: int = 4
-    crawler_delay_seconds: float = 0.5
+    crawler_max_pages: int | None = None
+    crawler_concurrency: int | None = None
+    crawler_delay_seconds: float | None = None
 
     # Elasticsearch (used by the elasticsearch index backend).
     elasticsearch_url: str = "http://127.0.0.1:9200"

@@ -28,12 +28,8 @@ class Services:
     llm: LLMProvider
     limiter: RateLimiter
     policy: RateLimitPolicy
+    llm_budget: TokenBudget  # daily LLM tokens used per site (in memory, per process)
     metrics: Metrics = field(default_factory=Metrics)
-
-    @cached_property
-    def llm_budget(self) -> TokenBudget:
-        """Daily LLM tokens used per site (in memory, per process)."""
-        return TokenBudget(self.settings.llm_daily_token_budget_per_site)
 
     @cached_property
     def embedder(self) -> Embedder:
@@ -71,4 +67,5 @@ def build_services(settings: Settings) -> Services:
         llm=registry.create_llm_provider(settings),
         limiter=limiter,
         policy=RateLimitPolicy(limiter, VisitorHasher(salt), settings),
+        llm_budget=TokenBudget(settings.llm_daily_token_budget_per_site),
     )

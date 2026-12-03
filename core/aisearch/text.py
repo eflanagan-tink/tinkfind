@@ -1,4 +1,5 @@
-"""Text normalisation shared by the interim embedder, the lexical reranker and snippets.
+"""Text normalisation shared by the interim embedder, the lexical reranker, snippets and the
+cleaning of ingested and crawled text.
 
 Everything here is deterministic and dependency-free. Folding makes French match with or
 without accents ("été" and "ete"), which a visitor typing on a phone often omits.
@@ -10,7 +11,12 @@ import re
 import unicodedata
 
 _WORD = re.compile(r"\w+", re.UNICODE)
+_WHITESPACE = re.compile(r"\s+")  # \s covers no-break spaces
 _LIGATURES = str.maketrans({"œ": "oe", "æ": "ae", "\u2019": "'", "\u2018": "'"})
+ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"  # invisible, carry no text
+_NO_ZERO_WIDTH = str.maketrans("", "", ZERO_WIDTH)
+# An inline style that hides an element: its text is not part of the readable page.
+HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 
 _FRENCH = (
     "a au aux avec ce ces dans de des du elle en et eux il je la le les leur lui ma mais me meme "
@@ -31,8 +37,18 @@ STOPWORDS = frozenset(f"{_FRENCH} {_ENGLISH}".split())
 
 def fold(text: str) -> str:
     """Lowercase and strip accents: ``"Réservé À l'été"`` becomes ``"reserve a l'ete"``."""
+    if text.isascii():  # no accent, ligature or curly quote to rewrite
+        return text.casefold()
     decomposed = unicodedata.normalize("NFKD", text.translate(_LIGATURES).casefold())
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def squash(text: str) -> str:
+    """``text`` as one line: NFC, no zero-width characters, runs of whitespace (no-break spaces
+    included) as one space."""
+    return _WHITESPACE.sub(
+        " ", unicodedata.normalize("NFC", text).translate(_NO_ZERO_WIDTH)
+    ).strip()
 
 
 def tokenize(text: str) -> list[str]:

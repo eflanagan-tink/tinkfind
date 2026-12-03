@@ -55,6 +55,8 @@ from aisearch.interfaces import (
 )
 from aisearch.logconfig import get_logger
 from aisearch.models import (
+    DEFAULT_LOCALE,
+    SUPPORTED_LOCALES,
     Chunk,
     DependencyStatus,
     GenerationState,
@@ -68,12 +70,11 @@ log = get_logger(__name__)
 
 SCHEMA_VERSION = 1
 _SOURCE_FIELDS = ["doc_id", "ordinal", "text", "url", "title", "locale", "type"]
-_LANGUAGES = {"fr": "fr", "en": "en"}
 _MAX_NUM_CANDIDATES = 10_000
 
 
 def _language(locale: str) -> str:
-    return _LANGUAGES.get(locale, "en")
+    return locale if locale in SUPPORTED_LOCALES else DEFAULT_LOCALE
 
 
 def _iso(moment: datetime) -> str:

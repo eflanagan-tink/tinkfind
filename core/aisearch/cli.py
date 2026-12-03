@@ -17,9 +17,10 @@ from typing import Annotated
 
 import typer
 
-from aisearch.config import load_settings
+from aisearch.config import Settings, load_settings
 from aisearch.db import create_tables, make_engine, make_session_factory, session_scope, utcnow
 from aisearch.errors import AppError, ConfigError
+from aisearch.models import SUPPORTED_LOCALES
 from aisearch.tenants.models import Tenant
 from aisearch.tenants.service import IssuedKey, TenantService
 
@@ -97,7 +98,8 @@ def tenant_create(
         ),
     ] = None,
     locale: Annotated[
-        list[str] | None, typer.Option("--locale", "-l", help="fr and/or en (default both)")
+        list[str] | None,
+        typer.Option("--locale", "-l", help="Locale (repeat); default all"),
     ] = None,
     slug: Annotated[str | None, typer.Option(help="URL-safe id; default from the name")] = None,
     public_key: Annotated[
@@ -225,7 +227,7 @@ def crawl(
         typer.Option(help="Sitemap URL (repeat); default: robots.txt, then /sitemap.xml"),
     ] = None,
     locale: Annotated[
-        list[str] | None, typer.Option(help="Locale to keep (repeat); default fr and en")
+        list[str] | None, typer.Option(help="Locale to keep (repeat); default: all supported")
     ] = None,
     default_locale: Annotated[
         str | None, typer.Option(help="Locale for pages that declare none")
@@ -234,10 +236,22 @@ def crawl(
         list[str] | None,
         typer.Option(help="'<path regex>=<type>' (repeat, first match wins); default type: page"),
     ] = None,
-    max_pages: Annotated[int, typer.Option(min=1)] = 5000,
-    concurrency: Annotated[int, typer.Option(min=1, max=32)] = 4,
-    delay: Annotated[float, typer.Option(min=0, help="Seconds between requests to one host")] = 0.5,
-    timeout: Annotated[float, typer.Option(min=1, help="Seconds per request")] = 20.0,
+    max_pages: Annotated[
+        int | None, typer.Option(min=1, help="Default: CRAWLER_MAX_PAGES, else 5000")
+    ] = None,
+    concurrency: Annotated[
+        int | None, typer.Option(min=1, max=32, help="Default: CRAWLER_CONCURRENCY, else 4")
+    ] = None,
+    delay: Annotated[
+        float | None,
+        typer.Option(
+            min=0,
+            help="Seconds between requests to one host. Default: CRAWLER_DELAY_SECONDS, else 0.5",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float | None, typer.Option(min=1, help="Seconds per request. Default 20")
+    ] = None,
     batch_size: Annotated[int, typer.Option(min=1, max=500)] = 200,
     generation: Annotated[
         str | None, typer.Option(help="Generation id (default: UTC time)")
@@ -275,11 +289,12 @@ def crawl(
             raise _fail("--since must be an ISO 8601 date or time.", 2)
     try:
         rules = tuple(TypeRule.parse(text) for text in type_rule or [])
-        config = CrawlConfig(
+        config = CrawlConfig.from_settings(
+            Settings(),  # not load_settings(): crawling needs no admin password
             base_url=base_url,
-            allowed_hosts=frozenset(h.strip().lower() for h in allowed_host or []),
-            sitemap_urls=tuple(sitemap_url or []),
-            locales=tuple(locale or ("fr", "en")),
+            allowed_hosts=frozenset(h.strip().lower() for h in allowed_host or []) or None,
+            sitemap_urls=tuple(sitemap_url or []) or None,
+            locales=tuple(locale or SUPPORTED_LOCALES),
             default_locale=default_locale,
             type_rules=rules,
             concurrency=concurrency,
@@ -290,7 +305,7 @@ def crawl(
         client_url = (
             None if dry_run else check_core_url(core_url, allow_insecure=allow_insecure_http)
         )
-    except ValueError as exc:
+    except (ValueError, ConfigError) as exc:  # bad options, check_core_url, bad settings
         raise _fail(str(exc), 2) from exc
     secret = None if dry_run else _secret_key(key_env, key_file)
 

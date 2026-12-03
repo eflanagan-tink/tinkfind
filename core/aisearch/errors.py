@@ -35,10 +35,6 @@ class AppError(Exception):
         self.headers = headers or {}
         self.extra = extra or {}
 
-    @property
-    def type_uri(self) -> str:
-        return f"{PROBLEM_URN_PREFIX}{self.slug}"
-
 
 class BadRequestError(AppError):
     status, slug, title = 400, "bad-request", "Bad request"

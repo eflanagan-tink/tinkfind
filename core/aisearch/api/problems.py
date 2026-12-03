@@ -9,7 +9,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from aisearch.errors import PROBLEM_URN_PREFIX, AppError
+from aisearch.api.schemas import Problem
+from aisearch.errors import AppError
 from aisearch.logconfig import get_logger
 
 log = get_logger(__name__)
@@ -47,20 +48,24 @@ def build_problem(
     headers: dict[str, str] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> JSONResponse:
-    request_id = getattr(request.state, "request_id", None)
-    body: dict[str, Any] = {"type": f"{PROBLEM_URN_PREFIX}{slug}", "title": title, "status": status}
-    if detail:
-        body["detail"] = detail
-    body["instance"] = request_path(request)
-    if request_id:
-        body["request_id"] = request_id
-    if extra:
-        body.update(extra)
+    request_id = getattr(request.state, "request_id", None) or None
+    problem = Problem.of(
+        slug,
+        title,
+        status,
+        detail=detail,
+        instance=request_path(request),
+        request_id=request_id,
+        extra=extra,
+    )
     response_headers = dict(headers or {})
     if request_id:
         response_headers.setdefault("X-Request-Id", request_id)
     return JSONResponse(
-        body, status_code=status, media_type=PROBLEM_MEDIA_TYPE, headers=response_headers
+        problem.model_dump(mode="json", exclude_none=True),
+        status_code=status,
+        media_type=PROBLEM_MEDIA_TYPE,
+        headers=response_headers,
     )
 
 

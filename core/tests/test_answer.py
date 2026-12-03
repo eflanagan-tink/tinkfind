@@ -14,6 +14,7 @@ from fastapi import FastAPI
 
 from aisearch.api.sse import KEEPALIVE, with_keepalive
 from aisearch.interfaces import LLMProvider, LLMUnavailableError
+from aisearch.llm.budget import TokenBudget
 from aisearch.models import (
     AnswerCitationEvent,
     AnswerDeclinedEvent,
@@ -55,6 +56,7 @@ def use(app: FastAPI, llm: LLMProvider, **settings: object) -> FakeRetrieval:
     services.llm = llm
     for key, value in settings.items():
         setattr(services.settings, key, value)
+    services.llm_budget = TokenBudget(services.settings.llm_daily_token_budget_per_site)
     return install(app)
 
 

@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import format_datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from defusedxml import ElementTree as SafeET  # sitemaps come from untrusted sites
@@ -32,7 +32,6 @@ from defusedxml.common import DefusedXmlException
 
 from aisearch.connectors.fetch import (
     HTML_TYPES,
-    USER_AGENT,
     FetchConfig,
     Fetcher,
     FetchSkipped,
@@ -46,7 +45,7 @@ from aisearch.extract.html import ExtractConfig, PageSkipped, TypeRule, extract_
 from aisearch.extract.urls import host_of, normalize_url
 from aisearch.interfaces import SourceConnector
 from aisearch.logconfig import get_logger
-from aisearch.models import DependencyStatus, Document, SiteRef
+from aisearch.models import SUPPORTED_LOCALES, DependencyStatus, Document, SiteRef
 
 if TYPE_CHECKING:
     from aisearch.config import Settings
@@ -55,6 +54,7 @@ log = get_logger(__name__)
 
 MAX_SITEMAP_BYTES = 50 * 1024 * 1024  # the sitemaps.org limit, uncompressed
 _MAX_SITEMAP_DEPTH = 3
+_FETCH_OPTIONS = ("concurrency", "delay_seconds", "timeout_seconds")  # of FetchConfig
 _DONE = object()
 
 
@@ -64,36 +64,44 @@ class CrawlConfig:
     # Hosts that may be fetched; the base URL's host is always included.
     allowed_hosts: frozenset[str] = frozenset()
     sitemap_urls: tuple[str, ...] = ()  # explicit; else robots.txt, else /sitemap.xml
-    locales: tuple[str, ...] = ("fr", "en")
+    locales: tuple[str, ...] = SUPPORTED_LOCALES
     default_locale: str | None = None
     default_type: str = "page"
     type_rules: tuple[TypeRule, ...] = ()
-    user_agent: str = USER_AGENT
-    concurrency: int = 4
-    delay_seconds: float = 0.5
-    timeout_seconds: float = 20.0
     max_pages: int = 5000
     max_sitemaps: int = 100
-    max_retries: int = 3
-    backoff_seconds: float = 1.0
-    max_backoff_seconds: float = 30.0
-    max_page_bytes: int = 5 * 1024 * 1024
+    fetch: FetchConfig = field(
+        default_factory=FetchConfig
+    )  # how to talk to the site; the defaults live there
+
+    @classmethod
+    def from_settings(cls, settings: Settings, **options: Any) -> CrawlConfig:
+        """The ``CRAWLER_*`` settings, with ``options`` on top (the CLI's options; ``None`` means
+        not given). What neither sets keeps the default of this class and of
+        :class:`~aisearch.connectors.fetch.FetchConfig`. The one place a config is built from
+        settings."""
+        hosts = frozenset(
+            h.strip().lower() for h in settings.crawler_allowed_hosts.split(",") if h.strip()
+        )
+        values = {
+            "base_url": settings.crawler_base_url,
+            "allowed_hosts": hosts or None,
+            "max_pages": settings.crawler_max_pages,
+            "concurrency": settings.crawler_concurrency,
+            "delay_seconds": settings.crawler_delay_seconds,
+        }
+        values.update({k: v for k, v in options.items() if v is not None})
+        values = {k: v for k, v in values.items() if v is not None}
+        if "base_url" not in values:
+            raise ConfigError("The sitemap connector needs CRAWLER_BASE_URL.")
+        fetch = FetchConfig(**{k: values.pop(k) for k in _FETCH_OPTIONS if k in values})
+        return cls(fetch=fetch, **values)
 
     def hosts(self) -> frozenset[str]:
         return self.allowed_hosts | {host_of(self.base_url)}
 
     def fetch_config(self) -> FetchConfig:
-        return FetchConfig(
-            user_agent=self.user_agent,
-            allowed_hosts=self.hosts(),
-            concurrency=self.concurrency,
-            delay_seconds=self.delay_seconds,
-            timeout_seconds=self.timeout_seconds,
-            max_retries=self.max_retries,
-            backoff_seconds=self.backoff_seconds,
-            max_backoff_seconds=self.max_backoff_seconds,
-            max_bytes=self.max_page_bytes,
-        )
+        return replace(self.fetch, allowed_hosts=self.hosts())
 
     def extract_config(self) -> ExtractConfig:
         return ExtractConfig(
@@ -157,20 +165,7 @@ class SitemapConnector(SourceConnector):
 
     @classmethod
     def from_settings(cls, settings: Settings) -> SitemapConnector:
-        if not settings.crawler_base_url:
-            raise ConfigError("The sitemap connector needs CRAWLER_BASE_URL.")
-        hosts = frozenset(
-            h.strip().lower() for h in settings.crawler_allowed_hosts.split(",") if h.strip()
-        )
-        return cls(
-            CrawlConfig(
-                base_url=settings.crawler_base_url,
-                allowed_hosts=hosts,
-                max_pages=settings.crawler_max_pages,
-                concurrency=settings.crawler_concurrency,
-                delay_seconds=settings.crawler_delay_seconds,
-            )
-        )
+        return cls(CrawlConfig.from_settings(settings))
 
     async def aclose(self) -> None:
         await self.fetcher.aclose()
@@ -274,7 +269,7 @@ class SitemapConnector(SourceConnector):
         report.counts["discovered"] = len(entries)
         log.info("crawl_started", site=site.slug, pages=len(entries), incremental=since is not None)
         pending = deque(entries)
-        out: asyncio.Queue[object] = asyncio.Queue(maxsize=self.config.concurrency * 2)
+        out: asyncio.Queue[object] = asyncio.Queue(maxsize=self.config.fetch.concurrency * 2)
         extract_config = self._extract_config_for(site)
 
         async def worker() -> None:
@@ -293,7 +288,7 @@ class SitemapConnector(SourceConnector):
             await asyncio.gather(*tasks)
             await out.put(_DONE)
 
-        workers = [asyncio.create_task(worker()) for _ in range(self.config.concurrency)]
+        workers = [asyncio.create_task(worker()) for _ in range(self.config.fetch.concurrency)]
         closer = asyncio.create_task(finish(workers))
         seen: set[str] = set()
         try:

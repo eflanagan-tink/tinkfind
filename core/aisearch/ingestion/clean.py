@@ -16,6 +16,8 @@ import unicodedata
 from html import unescape
 from html.parser import HTMLParser
 
+from aisearch.text import HIDDEN_STYLE, ZERO_WIDTH
+
 _DROPPED = frozenset({"script", "style", "noscript", "template", "iframe", "object", "embed"})
 _VOID = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
@@ -29,9 +31,8 @@ _BLOCK = frozenset(
     }
 )  # fmt: skip
 _CELLS = frozenset({"td", "th"})
-_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.IGNORECASE)
 _DATA_URI = re.compile(r"data:[\w.+-]+/[\w.+-]+(?:;[\w=.+-]+)*;base64,[A-Za-z0-9+/=_-]{64,}")
-_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f​-‍⁠﻿]")
+_CONTROL = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f" + ZERO_WIDTH + "]")
 _INLINE_SPACE = re.compile(r"[^\S\n]+")
 _BLANK_RUNS = re.compile(r"\n{3,}")
 _TAG_START = re.compile(r"<[A-Za-z!/?]")
@@ -59,7 +60,7 @@ class _TextExtractor(HTMLParser):
             tag in _DROPPED
             or "hidden" in attributes
             or attributes.get("aria-hidden") == "true"
-            or _HIDDEN_STYLE.search(attributes.get("style") or "") is not None
+            or HIDDEN_STYLE.search(attributes.get("style") or "") is not None
         )
         if hidden and tag not in _VOID:
             self._skip_tag, self._skip_depth = tag, 1

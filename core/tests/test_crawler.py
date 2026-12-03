@@ -150,9 +150,10 @@ def site():
         yield server
 
 
-def crawl_config(site: LocalServer, **overrides) -> CrawlConfig:
-    options = {"base_url": site.base_url, "delay_seconds": 0.0, "backoff_seconds": 0.0}
-    return CrawlConfig(**(options | overrides))
+def crawl_config(site: LocalServer, *, fetch: dict | None = None, **overrides) -> CrawlConfig:
+    """No politeness delay, no backoff; ``fetch`` overrides FetchConfig fields."""
+    options = {"delay_seconds": 0.0, "backoff_seconds": 0.0} | (fetch or {})
+    return CrawlConfig(base_url=site.base_url, fetch=FetchConfig(**options), **overrides)
 
 
 async def collect(connector: SitemapConnector, since: datetime | None = None) -> list[Document]:
@@ -490,7 +491,7 @@ async def test_incremental_crawl_never_completes(site: LocalServer, core: FakeCo
 
 @pytest.mark.parametrize(
     ("crawl", "blocker"),
-    [({"max_pages": 3}, "max_pages"), ({"max_retries": 0}, "pages failed to load")],
+    [({"max_pages": 3}, "max_pages"), ({"fetch": {"max_retries": 0}}, "pages failed to load")],
 )
 async def test_an_incomplete_full_crawl_does_not_delete_anything(
     site: LocalServer, core: FakeCore, crawl: dict, blocker: str
@@ -606,6 +607,28 @@ def test_cli_refuses_the_key_over_plain_http_to_a_remote_host(site: LocalServer)
     )
     assert result.exit_code == 2
     assert site.requests == []
+
+
+def test_crawl_options_win_over_settings_which_win_over_the_defaults():
+    settings = Settings(
+        _env_file=None,
+        crawler_base_url="https://www.example.com/",
+        crawler_concurrency=2,
+        crawler_max_pages=10,
+    )
+    config = CrawlConfig.from_settings(settings, concurrency=None, delay_seconds=0.1)
+
+    assert config.fetch.concurrency == 2  # from the settings
+    assert config.max_pages == 10
+    assert config.fetch.delay_seconds == 0.1  # from the option
+    assert config.fetch.timeout_seconds == FetchConfig().timeout_seconds  # neither: the default
+    assert CrawlConfig.from_settings(settings, max_pages=3).max_pages == 3
+    assert (
+        CrawlConfig.from_settings(
+            Settings(_env_file=None, crawler_base_url="https://a.test/")
+        ).max_pages
+        == 5000
+    )
 
 
 def test_the_sitemap_connector_builds_from_settings():

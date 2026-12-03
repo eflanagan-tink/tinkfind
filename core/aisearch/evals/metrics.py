@@ -11,6 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
+from aisearch.extract.urls import normalize_url
+
 RELEVANT_GRADE = 2  # README: "at least one document with grade 2 or 3"
 CITABLE_GRADE = 1  # a cited document must be among the expected ones with grade >= 1
 
@@ -30,13 +32,15 @@ class DocRef:
 
 
 def normalize_doc(ref: str) -> str:
-    """Key for comparing a document reference: URLs lose the fragment, a trailing slash and the
-    case of scheme and host; ids are compared as written."""
-    if not ref.lower().startswith(("http://", "https://")):
+    """Key for comparing a document reference: URLs are normalised like the crawler's
+    (:func:`~aisearch.extract.urls.normalize_url`: case of scheme and host, fragment, default port,
+    tracking parameters) and also lose a trailing slash; ids are compared as written."""
+    url = normalize_url(ref)
+    if url is None:
         return ref
-    parts = urlsplit(ref)
+    parts = urlsplit(url)
     path = parts.path.rstrip("/") or "/"
-    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
 
 def keys_of(doc: DocRef) -> set[str]:

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from aisearch.db import utcnow
 from aisearch.errors import AppError, NotFoundError, ValidationProblem
+from aisearch.models import SUPPORTED_LOCALES
 from aisearch.tenants.domains import normalize_domain
 from aisearch.tenants.keys import (
     GeneratedKey,
@@ -23,7 +24,6 @@ from aisearch.tenants.keys import (
 )
 from aisearch.tenants.models import ApiKey, Tenant
 
-SUPPORTED_LOCALES = ("fr", "en")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
 
