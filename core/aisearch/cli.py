@@ -7,8 +7,12 @@ non-local admin password guard.
 
 from __future__ import annotations
 
+import asyncio
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -169,6 +173,174 @@ def key_revoke(ref: str, key_id: str) -> None:
     with _service() as service:
         service.revoke_key(ref, key_id)
         typer.echo(f"Revoked {key_id}.")
+
+
+DEFAULT_KEY_ENV = "AISEARCH_SITE_KEY"
+
+
+def _fail(message: str, code: int = 1) -> typer.Exit:
+    typer.secho(f"Error: {message}", fg=typer.colors.RED, err=True)
+    return typer.Exit(code)
+
+
+def _secret_key(key_env: str, key_file: Path | None) -> str:
+    """The site's secret key from a file or an environment variable, never from argv."""
+    if key_file is not None:
+        try:
+            value = key_file.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise _fail(f"Cannot read the key file: {exc.strerror}.", 2) from exc
+        source = f"file {key_file}"
+    else:
+        value = os.environ.get(key_env, "").strip()
+        source = f"environment variable {key_env}"
+    if not value:
+        raise _fail(f"No site key: {source} is empty or unset.", 2)
+    return value
+
+
+@app.command("crawl")
+def crawl(
+    site: Annotated[str, typer.Option(help="Site slug (names the run in logs and the output)")],
+    base_url: Annotated[str, typer.Option(help="Site root, e.g. https://www.example.com/")],
+    since: Annotated[
+        str | None,
+        typer.Option(help="Incremental: only pages changed after this ISO time. Never completes"),
+    ] = None,
+    core_url: Annotated[
+        str, typer.Option(envvar="AISEARCH_CORE_URL", help="Core service URL")
+    ] = "http://127.0.0.1:8000",
+    key_env: Annotated[
+        str, typer.Option(help="Environment variable holding the site's secret key")
+    ] = DEFAULT_KEY_ENV,
+    key_file: Annotated[
+        Path | None, typer.Option(help="File holding the secret key (used instead of key-env)")
+    ] = None,
+    allowed_host: Annotated[
+        list[str] | None,
+        typer.Option(help="Extra host to crawl (repeat); the base host is implied"),
+    ] = None,
+    sitemap_url: Annotated[
+        list[str] | None,
+        typer.Option(help="Sitemap URL (repeat); default: robots.txt, then /sitemap.xml"),
+    ] = None,
+    locale: Annotated[
+        list[str] | None, typer.Option(help="Locale to keep (repeat); default fr and en")
+    ] = None,
+    default_locale: Annotated[
+        str | None, typer.Option(help="Locale for pages that declare none")
+    ] = None,
+    type_rule: Annotated[
+        list[str] | None,
+        typer.Option(help="'<path regex>=<type>' (repeat, first match wins); default type: page"),
+    ] = None,
+    max_pages: Annotated[int, typer.Option(min=1)] = 5000,
+    concurrency: Annotated[int, typer.Option(min=1, max=32)] = 4,
+    delay: Annotated[float, typer.Option(min=0, help="Seconds between requests to one host")] = 0.5,
+    timeout: Annotated[float, typer.Option(min=1, help="Seconds per request")] = 20.0,
+    batch_size: Annotated[int, typer.Option(min=1, max=500)] = 200,
+    generation: Annotated[
+        str | None, typer.Option(help="Generation id (default: UTC time)")
+    ] = None,
+    max_error_ratio: Annotated[
+        float, typer.Option(min=0, max=1, help="Skip completing if more pages than this failed")
+    ] = 0.05,
+    dry_run: Annotated[
+        Path | None,
+        typer.Option(help="Write the documents as JSONL to this file instead of pushing"),
+    ] = None,
+    allow_insecure_http: Annotated[
+        bool, typer.Option(help="Allow the key over plain http to a non-local core")
+    ] = False,
+) -> None:
+    """Crawl a site through its sitemap and index it in the core.
+
+    A full crawl sends every page under one generation, then completes it, which deletes
+    what the crawl did not see. With --since, only changed pages are sent and nothing is
+    deleted. Needs the site's secret key (AISEARCH_SITE_KEY or --key-file) unless --dry-run.
+    """
+    from aisearch.connectors.push import (
+        CoreClient,
+        CoreError,
+        check_core_url,
+        new_generation,
+        run_crawl,
+    )
+    from aisearch.connectors.sitemap import CrawlConfig, SitemapConnector
+    from aisearch.extract.dates import parse_timestamp
+    from aisearch.extract.html import TypeRule
+    from aisearch.logconfig import configure_logging
+    from aisearch.models import SiteRef
+
+    configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    since_at: datetime | None = None
+    if since is not None:
+        since_at = parse_timestamp(since)
+        if since_at is None:
+            raise _fail("--since must be an ISO 8601 date or time.", 2)
+    try:
+        rules = tuple(TypeRule.parse(text) for text in type_rule or [])
+        config = CrawlConfig(
+            base_url=base_url,
+            allowed_hosts=frozenset(h.strip().lower() for h in allowed_host or []),
+            sitemap_urls=tuple(sitemap_url or []),
+            locales=tuple(locale or ("fr", "en")),
+            default_locale=default_locale,
+            type_rules=rules,
+            concurrency=concurrency,
+            delay_seconds=delay,
+            timeout_seconds=timeout,
+            max_pages=max_pages,
+        )
+        client_url = (
+            None if dry_run else check_core_url(core_url, allow_insecure=allow_insecure_http)
+        )
+    except ValueError as exc:
+        raise _fail(str(exc), 2) from exc
+    secret = None if dry_run else _secret_key(key_env, key_file)
+
+    async def main() -> None:
+        connector = SitemapConnector(config)
+        core = CoreClient(client_url, secret) if client_url and secret else None
+        run_id = generation or new_generation(incremental=since_at is not None)
+        site_ref = SiteRef(tenant_id=site, slug=site, index_alias="", locales=config.locales)
+        try:
+            summary = await run_crawl(
+                connector,
+                site_ref,
+                core=core,
+                generation=run_id,
+                since=since_at,
+                batch_size=batch_size,
+                dry_run_path=dry_run,
+                max_error_ratio=max_error_ratio,
+            )
+        except CoreError as exc:
+            raise _fail(str(exc)) from exc
+        finally:
+            await connector.aclose()
+            if core is not None:
+                await core.aclose()
+        typer.echo(
+            f"generation {summary.generation}: {summary.documents} documents"
+            + (
+                f" written to {dry_run}"
+                if dry_run
+                else f", {summary.batches} batches, "
+                f"{summary.accepted} accepted, {summary.rejected} rejected"
+            )
+        )
+        if summary.counts:
+            typer.echo("  " + ", ".join(f"{k}={v}" for k, v in summary.counts.items()))
+        if summary.completed:
+            typer.echo(f"  completed: {summary.deleted} stale documents deleted")
+        else:
+            typer.secho(
+                "  not completed (nothing deleted): " + "; ".join(summary.not_completed),
+                fg=typer.colors.YELLOW if since_at or dry_run else typer.colors.RED,
+            )
+
+    asyncio.run(main())
 
 
 if __name__ == "__main__":

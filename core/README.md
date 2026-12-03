@@ -51,6 +51,7 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `LLM_FIRST_TOKEN_TIMEOUT_SECONDS`, `LLM_TOTAL_TIMEOUT_SECONDS` | `5`, `20` | Past either, the answer is degraded (`llm_timeout`) |
 | `LLM_DAILY_TOKEN_BUDGET_PER_SITE` | `0` (unlimited) | In memory, per process. Over it: degraded (`budget_exceeded`) |
 | `LLM_INPUT_USD_PER_MTOK`, `LLM_OUTPUT_USD_PER_MTOK`, `LLM_CACHE_READ_USD_PER_MTOK`, `LLM_CACHE_WRITE_USD_PER_MTOK` | `4`, `20`, `0.20`, `5` | Rates for the cost metric (Opus 5.5 list prices) |
+| `CRAWLER_BASE_URL`, `CRAWLER_ALLOWED_HOSTS`, `CRAWLER_MAX_PAGES`, `CRAWLER_CONCURRENCY`, `CRAWLER_DELAY_SECONDS` | unset, none, `5000`, `4`, `0.5` | Only for building the `sitemap` connector through the registry; the `crawl` command takes options instead |
 | `LOG_LEVEL` | `INFO` | JSON logs on stdout |
 
 ## Run
@@ -96,6 +97,56 @@ on the site's domains. `*.example.com` matches subdomains only; register the bar
 
 Outside `APP_ENV=local` the tables are not created at startup: run `python -m aisearch.cli init-db` once.
 
+## Crawler
+
+Indexes a site that has no CMS plugin: reads its sitemap, extracts each page to the canonical document
+([`docs/api/document-schema.md`](../docs/api/document-schema.md)) and pushes it to the core's `/v1` API. Point it only at
+sites you are allowed to crawl; it identifies itself as `TinkAISearchCrawler/0.1`.
+
+```bash
+cd core
+export AISEARCH_SITE_KEY=aisk_...            # the site's secret key; or --key-file /path/to/file. Never an argument
+.venv/bin/python -m aisearch.cli crawl --site via-rail-demo --base-url https://www.example.com/ \
+    --core-url http://127.0.0.1:8000          # or AISEARCH_CORE_URL
+# Look before pushing: writes JSONL (one canonical document per line), needs no key, pushes nothing
+.venv/bin/python -m aisearch.cli crawl --site via-rail-demo --base-url https://www.example.com/ --dry-run docs.jsonl
+# Incremental: only pages changed after a time; sends batches, deletes nothing
+.venv/bin/python -m aisearch.cli crawl --site via-rail-demo --base-url https://www.example.com/ --since 2026-12-01T00:00:00Z
+```
+
+Useful options (`crawl --help` lists all): `--allowed-host` (repeat; the base host is implied, e.g. add the bare domain
+when the base is `www.`), `--sitemap-url`, `--locale` / `--default-locale` (pages in other languages are skipped),
+`--type-rule '^/(fr|en)/blogue?/=post'` (path regex to document `type`, first match wins, default `page`),
+`--max-pages`, `--concurrency`, `--delay`, `--timeout`, `--batch-size`.
+
+What it does and honours:
+
+- **Discovery:** `robots.txt` `Sitemap:` lines, else `/sitemap.xml`; sitemap indexes and urlsets, `.xml.gz` too.
+  Same-host only; a redirect off the allowed hosts is not followed.
+- **Manners:** `robots.txt` `Disallow` (the group naming this crawler, else `*`; `*` and `$` wildcards, longest match,
+  `Crawl-delay` as a minimum delay), `noindex` in `<meta name="robots">` and `X-Robots-Tag`, a delay per host,
+  bounded concurrency, request deadline, retries with backoff on 5xx and 429 (`Retry-After` honoured), non-HTML skipped
+  before the body is downloaded. An unreachable `robots.txt` (5xx) means the host is skipped for the run.
+- **Extraction:** title from `og:title`, `<title>` or `<h1>` (a trailing site name is cut); body from `main`,
+  `[role=main]` or a single `article`, else `body`, without navigation, header/footer, sidebars, forms, scripts, cookie
+  banners and hidden text; locale from `<html lang>` (`fr-CA` becomes `fr`), else `Content-Language`, else a `/fr/` or
+  `/en/` path prefix; canonical URL from `rel=canonical` (tracking parameters dropped). A page whose body is empty is
+  not sent.
+- **Ids:** `{sha256(canonical URL)[:32]}:{locale}`. A crawled page has no CMS entity id and its URL is the only
+  stable identity; a digest always fits the id rules. A page that moves to a new URL becomes a new document.
+- **`updated_at`:** sitemap `lastmod`, else the page's modified-time meta tag, else `Last-Modified`, else the crawl time.
+- **Generations:** a full crawl sends every batch (200 documents by default, at most 500) with one `generation`, then calls
+  `POST /v1/reindex/{generation}:complete`, which deletes what the crawl did not see. An incremental run
+  (`--since`: sitemaps and URLs with an older `lastmod` are not fetched, other pages are asked with
+  `If-Modified-Since`) never completes. A full crawl is **not** completed, and the command says why, when its result may
+  be partial: a sitemap that could not be read, `--max-pages` hit, more than `--max-error-ratio` (5%) of pages failing
+  with a server or network error, or no documents at all.
+- **Secrets and logs:** the key is read from the environment or a file and sent only as `Authorization: Bearer`. Plain
+  `http://` to a non-local core is refused (`--allow-insecure-http` overrides). Logs carry counts and URLs, never bodies
+  or keys. The core limits bulk calls per site (10 a minute by default); a 429 is retried after `Retry-After`.
+
+The crawler tests run against a fixture site and a fake core served on 127.0.0.1; nothing else is fetched.
+
 ## Tests and lint
 
 ```bash
@@ -127,7 +178,9 @@ aisearch/
   answering.py      /v1/answer orchestration: results, LLM events, done, degraded mode
   redaction.py      PII redaction of the query before it reaches the LLM
   backends/elasticsearch.py   health only, for now
-  cli.py            admin CLI
+  cli.py            admin CLI and the `crawl` command
+  connectors/       sitemap crawler: sitemap.py (SourceConnector), fetch.py, robots.py, push.py (core client)
+  extract/          HTML to canonical document: html.py, urls.py, dates.py
 ```
 
 ## Extension points
@@ -144,7 +197,7 @@ rules: methods are `async`; build with `from_settings(settings)`; release in `ac
 | `Embedder` | `EMBEDDER` (`hashing`, `bge-m3`) | `aisearch/embedders/hashing.py` (deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
 | `Reranker` | `RERANKER` (`none`, `bge-reranker`) | `aisearch/rerankers/bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
 | `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
-| `SourceConnector` | `SOURCE_CONNECTOR` (`sitemap`) | `aisearch/connectors/sitemap.py` | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
+| `SourceConnector` | `SOURCE_CONNECTOR` (`sitemap`) | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
 | `RateLimiter` | `RATE_LIMITER` (`memory`) | `aisearch/ratelimit/memory.py` (a Redis one later) | `hit(checks)` charges all checks atomically or none, returns the longest `Retry-After`; counters shared across API nodes in production; keys never hold a raw IP |
 
 The seven endpoints to fill in are in `aisearch/api/v1/documents.py` and `aisearch/api/v1/search.py`: replace the

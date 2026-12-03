@@ -82,6 +82,7 @@ API nodes agree.
 11. **Body limit** is enforced from `Content-Length` only.
 12. **Python:** `requires-python >=3.12`, but only 3.14 is installed here, so 3.12 and 3.13 are untested.
 13. **Not built:** Alembic migrations (tables come from `create_all`, local only, or `cli init-db`), a shared-store
-    rate limiter, tracing, the embedder, reranker, connector and Claude provider modules named in the registry.
+    rate limiter, tracing, the embedder, reranker and Claude provider modules named in the registry (the sitemap connector
+    and the `crawl` command now exist, see README "Crawler").
 14. **Commit trailer and subject:** the attribution reminder in this session names Claude Sonnet 5.5, so commits end
     with that trailer, not the Opus 5.5 line in the brief. No ticket exists, so subjects have no `T<ticket>:` prefix.
