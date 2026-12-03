@@ -1,4 +1,4 @@
-// Search session: runs /search and /answer for the current query, cancels the
+// Search session: runs /answer (or /search) for the current query, cancels the
 // previous query's requests when a new one starts, and keeps the state the UI
 // renders. No DOM; `fetch` is injected, so it is testable with a fake.
 
@@ -13,6 +13,7 @@ import {
 import { readSse } from './sse.js';
 
 export const DEFAULT_LIMIT = 10;
+const MAX_SEARCH_LIMIT = 50; // /v1/search `limit` maximum (openapi.yaml)
 
 export function buildRequest(endpoint, path, { query, locale, limit, cursor, publicKey, signal, stream }) {
   const headers = { 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' };
@@ -35,6 +36,7 @@ export function initialSessionState() {
     hits: [],
     hitsFrom: null, // search | answer
     nextCursor: null,
+    canLoadMore: false, // "Show more results" can fetch another page
     loadingMore: false,
     searchError: null, // {status, title, requestId}
     answersEnabled: false,
@@ -43,6 +45,7 @@ export function initialSessionState() {
 }
 
 const isAbort = (e) => e?.name === 'AbortError';
+const toProblem = (e) => e?.problem ?? { status: 0, title: '', requestId: '' };
 
 async function readProblem(response) {
   let body = null;
@@ -68,49 +71,60 @@ export function createSession(getConfig, { onChange, onEvent = () => {} }) {
     state = { ...state, ...patch };
     onChange(state);
   };
-  const callFetch = (cfg, url, init) => (cfg.fetch ?? ((...a) => globalThis.fetch(...a)))(url, init);
+  const pageLimit = (cfg) => cfg.limit ?? DEFAULT_LIMIT;
+  const send = (cfg, path, query, token, extra = {}) => {
+    const [url, init] = buildRequest(cfg.endpoint, path, {
+      query,
+      locale: cfg.locale,
+      limit: pageLimit(cfg),
+      publicKey: cfg.publicKey,
+      signal: token.signal,
+      ...extra,
+    });
+    return (cfg.fetch ?? ((...a) => globalThis.fetch(...a)))(url, init);
+  };
 
+  /** One page of /search. Throws an Error carrying `problem` on an HTTP failure. */
+  async function fetchPage(cfg, query, token, extra) {
+    const response = await send(cfg, 'search', query, token, extra);
+    if (!response.ok) throw Object.assign(new Error('search failed'), { problem: await readProblem(response) });
+    const data = await response.json();
+    return { hits: parseHits(data?.hits), nextCursor: typeof data?.next_cursor === 'string' ? data.next_cursor : null };
+  }
+
+  /** First page from /search: used when answers are off, and as the fallback when the stream fails first. */
   async function runSearch(cfg, query, token) {
     try {
-      const [url, init] = buildRequest(cfg.endpoint, 'search', {
-        query,
-        locale: cfg.locale,
-        limit: cfg.limit ?? DEFAULT_LIMIT,
-        publicKey: cfg.publicKey,
-        signal: token.signal,
-      });
-      const response = await callFetch(cfg, url, init);
-      if (!response.ok) throw Object.assign(new Error('search failed'), { problem: await readProblem(response) });
-      const data = await response.json();
+      const { hits, nextCursor } = await fetchPage(cfg, query, token);
       if (!token.isCurrent()) return;
-      const hits = parseHits(data?.hits);
-      set({
-        status: 'ready',
-        hits,
-        hitsFrom: 'search',
-        nextCursor: typeof data?.next_cursor === 'string' ? data.next_cursor : null,
-        searchError: null,
-      });
+      set({ status: 'ready', hits, hitsFrom: 'search', nextCursor, canLoadMore: nextCursor !== null, searchError: null });
       onEvent('results', { query, count: hits.length, source: 'search' });
     } catch (e) {
       if (isAbort(e) || !token.isCurrent()) return;
-      const problem = e.problem ?? { status: 0, title: '', requestId: '' };
-      // The answer stream may already have delivered a usable list.
-      set(state.hitsFrom ? { searchError: problem } : { status: 'error', searchError: problem });
+      const problem = toProblem(e);
+      set({ status: 'error', searchError: problem });
       onEvent('error', { scope: 'search', status: problem.status });
     }
   }
 
-  function applyAnswerEvent(type, data, token) {
+  function applyAnswerEvent(type, data, token, cfg) {
     if (!token.isCurrent()) return;
     const answer = reduceAnswer(state.answer, type, data);
     if (answer === state.answer) return;
     const patch = { answer };
-    if (type === 'results' && state.hitsFrom === null) {
-      // /search has not answered yet: show the stream's list straight away.
-      Object.assign(patch, { status: 'ready', hits: answer.hits, hitsFrom: 'answer' });
+    const firstPage = type === 'results' && state.hitsFrom === null;
+    if (firstPage) {
+      // The first page of hits comes from the stream and /search is skipped.
+      // The stream has no cursor, so a full page is the sign that more may exist.
+      Object.assign(patch, {
+        status: 'ready',
+        hits: answer.hits,
+        hitsFrom: 'answer',
+        canLoadMore: answer.hits.length >= pageLimit(cfg),
+      });
     }
     set(patch);
+    if (firstPage) onEvent('results', { query: state.query, count: answer.hits.length, source: 'search' });
     if (answer.phase === 'done' || answer.phase === 'degraded') {
       onEvent('answer-done', { query: state.query, degraded: answer.degraded, reason: answer.reason });
     } else if (answer.phase === 'error' && type === 'error') {
@@ -118,26 +132,28 @@ export function createSession(getConfig, { onChange, onEvent = () => {} }) {
     }
   }
 
-  async function runAnswer(cfg, query, token) {
-    const fail = (problem) => {
-      if (!token.isCurrent()) return;
-      set({ answer: { ...state.answer, phase: 'error', error: problem } });
-      onEvent('error', { scope: 'answer', status: problem.status });
-    };
+  /** The stream ended or the connection dropped before `done` / `error`. */
+  function interrupt(token) {
+    if (!token.isCurrent()) return;
+    const closed = interruptAnswer(state.answer);
+    if (closed === state.answer) return;
+    set({ answer: closed });
+    onEvent('error', { scope: 'answer', status: 0 });
+  }
+
+  function failAnswer(token, problem) {
+    if (!token.isCurrent()) return;
+    set({ answer: { ...state.answer, phase: 'error', error: problem } });
+    onEvent('error', { scope: 'answer', status: problem.status });
+  }
+
+  async function streamAnswer(cfg, query, token) {
     try {
-      const [url, init] = buildRequest(cfg.endpoint, 'answer', {
-        query,
-        locale: cfg.locale,
-        limit: cfg.limit ?? DEFAULT_LIMIT,
-        publicKey: cfg.publicKey,
-        signal: token.signal,
-        stream: true,
-      });
-      const response = await callFetch(cfg, url, init);
-      if (!response.ok) return fail(await readProblem(response));
+      const response = await send(cfg, 'answer', query, token, { stream: true });
+      if (!response.ok) return failAnswer(token, await readProblem(response));
       if (!(response.headers.get('content-type') ?? '').includes('text/event-stream')) {
         // A proxy that answers 200 with HTML or JSON is not an SSE stream.
-        return fail({ status: response.status, title: '', requestId: '' });
+        return failAnswer(token, { status: response.status, title: '', requestId: '' });
       }
       await readSse(response, ({ type, data }) => {
         let payload;
@@ -146,23 +162,18 @@ export function createSession(getConfig, { onChange, onEvent = () => {} }) {
         } catch {
           return; // malformed event: ignore, keep the stream
         }
-        applyAnswerEvent(type, payload, token);
+        applyAnswerEvent(type, payload, token, cfg);
       });
-      if (!token.isCurrent()) return;
-      // Stream closed without `done` or `error`: the connection was cut.
-      const closed = interruptAnswer(state.answer);
-      if (closed !== state.answer) {
-        set({ answer: closed });
-        onEvent('error', { scope: 'answer', status: 0 });
-      }
+      interrupt(token);
     } catch (e) {
-      if (isAbort(e) || !token.isCurrent()) return;
-      const closed = interruptAnswer(state.answer);
-      if (closed !== state.answer) {
-        set({ answer: closed });
-        onEvent('error', { scope: 'answer', status: 0 });
-      }
+      if (!isAbort(e)) interrupt(token);
     }
+  }
+
+  async function runAnswer(cfg, query, token) {
+    await streamAnswer(cfg, query, token);
+    // The stream failed before its `results` event: still show the plain list.
+    if (token.isCurrent() && state.hitsFrom === null) await runSearch(cfg, query, token);
   }
 
   return {
@@ -170,7 +181,11 @@ export function createSession(getConfig, { onChange, onEvent = () => {} }) {
       return state;
     },
 
-    /** Start a new query; cancels the previous query's in-flight requests. */
+    /**
+     * Start a new query; cancels the previous query's in-flight requests.
+     * Answers on: /answer alone supplies the first page of hits (its `results`
+     * event) and the summary. Answers off: /search only.
+     */
     async search(rawQuery) {
       const query = String(rawQuery ?? '').trim();
       if (!query) return;
@@ -188,44 +203,38 @@ export function createSession(getConfig, { onChange, onEvent = () => {} }) {
       };
       onChange(state);
       onEvent('search', { query, locale: cfg.locale });
-      await Promise.all([
-        runSearch(cfg, query, token),
-        answersEnabled ? runAnswer(cfg, query, token) : undefined,
-      ]);
+      await (answersEnabled ? runAnswer : runSearch)(cfg, query, token);
     },
 
-    /** Append the next page of /search results (the answer stream has no cursor). */
+    /**
+     * Append the next page of /search results. Hits that came from the answer
+     * stream have no cursor, so the first extra page re-reads /search from the
+     * top, wide enough to cover what is shown, and keeps only the new hits.
+     */
     async loadMore() {
-      if (!state.nextCursor || state.loadingMore || state.hitsFrom !== 'search') return;
+      if (!state.canLoadMore || state.loadingMore) return;
       const cfg = getConfig();
       const query = state.query;
       const token = moreSlot.begin();
+      const extra = state.nextCursor
+        ? { cursor: state.nextCursor }
+        : { limit: Math.min(MAX_SEARCH_LIMIT, state.hits.length + pageLimit(cfg)) };
       set({ loadingMore: true });
       try {
-        const [url, init] = buildRequest(cfg.endpoint, 'search', {
-          query,
-          locale: cfg.locale,
-          limit: cfg.limit ?? DEFAULT_LIMIT,
-          cursor: state.nextCursor,
-          publicKey: cfg.publicKey,
-          signal: token.signal,
-        });
-        const response = await callFetch(cfg, url, init);
-        if (!response.ok) throw Object.assign(new Error('page failed'), { problem: await readProblem(response) });
-        const data = await response.json();
+        const { hits, nextCursor } = await fetchPage(cfg, query, token, extra);
         if (!token.isCurrent()) return;
         const known = new Set(state.hits.map((h) => h.id));
-        const more = parseHits(data?.hits).filter((h) => !known.has(h.id));
         set({
-          hits: [...state.hits, ...more],
-          nextCursor: typeof data?.next_cursor === 'string' ? data.next_cursor : null,
+          hits: [...state.hits, ...hits.filter((h) => !known.has(h.id))],
+          nextCursor,
+          canLoadMore: nextCursor !== null,
           loadingMore: false,
           searchError: null,
         });
         onEvent('results', { query, count: state.hits.length, source: 'more' });
       } catch (e) {
         if (isAbort(e) || !token.isCurrent()) return;
-        const problem = e.problem ?? { status: 0, title: '', requestId: '' };
+        const problem = toProblem(e);
         set({ loadingMore: false, searchError: problem });
         onEvent('error', { scope: 'search', status: problem.status });
       }

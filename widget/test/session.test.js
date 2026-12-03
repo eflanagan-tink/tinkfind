@@ -49,28 +49,34 @@ test('buildRequest: public key header only when configured; no secret or end-use
   assert.equal(JSON.parse(withKey.body).cursor, 'c1');
 });
 
-test('results from /search show first; the answer streams in after, then completes', async () => {
+test('answers on: the stream supplies the first page, /search is not called, and the summary completes', async () => {
+  const urls = [];
   let answer;
   const fetchImpl = async (url, init) => {
-    if (url.endsWith('/search')) return json(200, { hits: [hit(1), hit(2)], next_cursor: null });
+    urls.push(url);
     answer = controlledStream(init.signal);
     return answer.response;
   };
   const { session, events } = makeSession(fetchImpl);
   const done = session.search('  change ticket ');
   await tick();
+  assert.equal(session.state.status, 'loading', 'nothing to show before the results event');
+  answer.send('results', { degraded: false, hits: [hit(1), hit(2)] });
+  await tick();
   assert.equal(session.state.status, 'ready');
+  assert.equal(session.state.hitsFrom, 'answer');
   assert.equal(session.state.hits.length, 2);
   assert.equal(session.state.answer.phase, 'streaming');
-  answer.send('results', { degraded: false, hits: [hit(1), hit(2)] });
   answer.send('summary.delta', { text: 'Hello [1]' });
   answer.send('done', { degraded: false, reason: null });
   answer.close();
   await done;
+  assert.deepEqual(urls, ['/ai-search/v1/answer']);
   assert.equal(session.state.query, 'change ticket');
   assert.equal(session.state.answer.phase, 'done');
   assert.equal(session.state.answer.summary, 'Hello [1]');
   assert.deepEqual(events.map((e) => e[0]), ['search', 'results', 'answer-done']);
+  assert.deepEqual(events[1], ['results', { query: 'change ticket', count: 2, source: 'search' }]);
 });
 
 test('a new query aborts the in-flight answer stream and ignores its late events', async () => {
@@ -170,18 +176,59 @@ test('the 429 problem is exposed with its status and request id', async () => {
   assert.deepEqual(session.state.answer.error, { status: 429, title: 'Too many requests', requestId: 'r1' });
 });
 
-test('if /search fails but the answer stream delivers results, the list still shows', async () => {
-  const fetchImpl = async (url) =>
-    url.endsWith('/search')
-      ? json(503, { title: 'Unavailable', status: 503 })
-      : new Response(sse('results', { degraded: false, hits: [hit(1)] }) + sse('done', { degraded: false, reason: null }), {
-          headers: { 'Content-Type': 'text/event-stream' },
-        });
+test('the stream failing before `results` falls back to /search so the list still shows', async () => {
+  const stories = {
+    http503: () => json(503, { title: 'Unavailable', status: 503 }),
+    html200: () => new Response('<html>proxy</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+    errorEvent: () => new Response(sse('error', { title: 'Internal error', status: 500 }), { headers: { 'Content-Type': 'text/event-stream' } }),
+    cutBeforeResults: () => new Response('', { headers: { 'Content-Type': 'text/event-stream' } }),
+    network: () => { throw new TypeError('network down'); },
+  };
+  for (const [name, make] of Object.entries(stories)) {
+    const urls = [];
+    const fetchImpl = async (url) => {
+      urls.push(url);
+      return url.endsWith('/search') ? json(200, { hits: [hit(7)], next_cursor: null }) : make();
+    };
+    const { session, events } = makeSession(fetchImpl);
+    await session.search('q');
+    assert.deepEqual(urls, ['/ai-search/v1/answer', '/ai-search/v1/search'], name);
+    assert.equal(session.state.status, 'ready', name);
+    assert.equal(session.state.hitsFrom, 'search', name);
+    assert.equal(session.state.hits[0].id, '7:en', name);
+    assert.equal(session.state.answer.phase, 'error', name);
+    assert.equal(events.filter((e) => e[0] === 'results').length, 1, name);
+  }
+});
+
+test('the stream failing after `results` does not trigger /search', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    return new Response(sse('results', { degraded: false, hits: [hit(1)] }) + sse('error', { title: 'x', status: 500 }), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  };
   const { session } = makeSession(fetchImpl);
   await session.search('q');
-  assert.equal(session.state.status, 'ready');
+  assert.deepEqual(urls, ['/ai-search/v1/answer']);
   assert.equal(session.state.hitsFrom, 'answer');
-  assert.equal(session.state.hits.length, 1);
+  assert.equal(session.state.answer.phase, 'error');
+});
+
+test('a stale fallback /search is not started once a newer query began', async () => {
+  const urls = [];
+  const fetchImpl = async (url, init) => {
+    urls.push([url, JSON.parse(init.body).query]);
+    if (url.endsWith('/search')) return json(200, { hits: [hit(2)], next_cursor: null });
+    return JSON.parse(init.body).query === 'old' ? json(503, { title: 'x', status: 503 }) : new Promise(() => {});
+  };
+  const { session } = makeSession(fetchImpl);
+  const old = session.search('old');
+  session.search('new');
+  await old;
+  assert.deepEqual(urls.filter(([u]) => u.endsWith('/search')), []);
+  session.cancel();
 });
 
 test('if both fail, the list shows an error state; a network error is status 0', async () => {
@@ -221,4 +268,57 @@ test('loadMore appends the next page, de-duplicates, and sends the cursor to /se
   assert.deepEqual(session.state.hits.map((h) => h.id), ['1:en', '2:en', '3:en']);
   assert.equal(session.state.nextCursor, null);
   assert.equal(bodies[1][1].cursor, 'c1');
+});
+
+test('answers=false never calls /answer', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    return json(200, { hits: [hit(1)], next_cursor: null });
+  };
+  const { session } = makeSession(fetchImpl, { answers: false });
+  await session.search('q');
+  assert.deepEqual(urls, ['/ai-search/v1/search']);
+  assert.equal(session.state.hitsFrom, 'search');
+  assert.equal(session.state.answer.phase, 'idle');
+});
+
+test('loadMore after an answer-sourced first page: /search from the top, wide enough, only new hits, then the cursor', async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push([url, body]);
+    if (url.endsWith('/answer')) {
+      return new Response(sse('results', { degraded: false, hits: [hit(1), hit(2)] }) + sse('done', { degraded: false, reason: null }), {
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    return json(200, body.cursor
+      ? { hits: [hit(5)], next_cursor: null }
+      : { hits: [hit(1), hit(2), hit(3), hit(4)], next_cursor: 'c4' });
+  };
+  const { session } = makeSession(fetchImpl, { limit: 2 });
+  await session.search('q');
+  assert.equal(session.state.nextCursor, null, 'the stream carries no cursor');
+  assert.equal(session.state.canLoadMore, true, 'a full page means there may be more');
+  await session.loadMore();
+  assert.equal(requests[1][0], '/ai-search/v1/search');
+  assert.equal(requests[1][1].cursor, undefined);
+  assert.equal(requests[1][1].limit, 4, 'shown hits + one page');
+  assert.deepEqual(session.state.hits.map((h) => h.id), ['1:en', '2:en', '3:en', '4:en']);
+  assert.equal(session.state.canLoadMore, true);
+  await session.loadMore();
+  assert.equal(requests[2][1].cursor, 'c4');
+  assert.deepEqual(session.state.hits.map((h) => h.id), ['1:en', '2:en', '3:en', '4:en', '5:en']);
+  assert.equal(session.state.canLoadMore, false);
+});
+
+test('a short answer-sourced page offers no "show more"', async () => {
+  const fetchImpl = async () =>
+    new Response(sse('results', { degraded: false, hits: [hit(1)] }) + sse('done', { degraded: false, reason: null }), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  const { session } = makeSession(fetchImpl);
+  await session.search('q');
+  assert.equal(session.state.canLoadMore, false);
 });

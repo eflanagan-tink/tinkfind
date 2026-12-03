@@ -2,7 +2,8 @@
 // the host, so a page restyles the widget from outside:
 //   ai-search { --ai-search-color-accent: #8a1538; }
 // The defaults below meet WCAG 2.2 AA (4.5:1 for text, 3:1 for borders and the
-// focus ring) on the backgrounds they are paired with: see test/contrast.test.js.
+// focus ring) on the backgrounds they are paired with: see test/i18n-styles.test.js,
+// which lists the pairs.
 // If you override a colour, check the pair you changed.
 
 export const TOKENS = {
@@ -24,22 +25,6 @@ export const TOKENS = {
   '--ai-search-gap': '1rem',
   '--ai-search-max-width': 'none',
 };
-
-// Pairs (foreground token, background token, minimum ratio) the defaults must meet.
-export const CONTRAST_PAIRS = [
-  ['--ai-search-color-fg', '--ai-search-color-bg', 4.5],
-  ['--ai-search-color-fg', '--ai-search-color-surface', 4.5],
-  ['--ai-search-color-muted', '--ai-search-color-bg', 4.5],
-  ['--ai-search-color-muted', '--ai-search-color-surface', 4.5],
-  ['--ai-search-color-accent', '--ai-search-color-bg', 4.5],
-  ['--ai-search-color-accent', '--ai-search-color-surface', 4.5],
-  ['--ai-search-color-accent-fg', '--ai-search-color-accent', 4.5],
-  ['--ai-search-color-warning-fg', '--ai-search-color-warning-bg', 4.5],
-  ['--ai-search-color-error', '--ai-search-color-bg', 4.5],
-  ['--ai-search-color-border', '--ai-search-color-bg', 3],
-  ['--ai-search-color-focus', '--ai-search-color-bg', 3],
-  ['--ai-search-color-focus', '--ai-search-color-surface', 3],
-];
 
 const tokenDecls = Object.entries(TOKENS)
   .map(([k, v]) => `${k}:${v};`)

@@ -75,6 +75,11 @@ function fill(template, params) {
   return template.replace(/\{(\w+)\}/g, (m, k) => (k in params ? String(params[k]) : m));
 }
 
+/** True when `key` has a string for `locale` (or English, which `t` falls back to). */
+export function has(locale, key) {
+  return key in (STRINGS[locale] ?? STRINGS[DEFAULT_LOCALE]) || key in STRINGS[DEFAULT_LOCALE];
+}
+
 /** Translate `key`; a missing key falls back to English, then to the key itself. */
 export function t(locale, key, params = {}) {
   const table = STRINGS[locale] ?? STRINGS[DEFAULT_LOCALE];
