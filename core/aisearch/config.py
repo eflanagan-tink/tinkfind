@@ -91,6 +91,8 @@ class Settings(BaseSettings):
 
     # Health probes give up after this long so /v1/health itself stays fast.
     health_timeout_seconds: float = 2.0
+    # The probes' result is shared by the health, readiness and metrics endpoints this long.
+    health_cache_seconds: float = 5.0
 
     # Limits (docs/governance.md section 4; proposals to calibrate on real traffic).
     rate_limit_tenant_search_per_minute: int = 300
@@ -102,8 +104,11 @@ class Settings(BaseSettings):
     # Secret mixed into the daily-rotating hash of visitor IPs. Unset: random per process.
     rate_limit_salt: SecretStr | None = None
 
-    # Largest accepted request body (openapi.yaml: 413 over 16 MiB).
+    # Largest accepted request body (openapi.yaml: 413 over 16 MiB). Only the routes that carry
+    # documents (PUT /v1/documents/{id}, POST /v1/documents:bulk) get that much; every other route
+    # takes at most max_small_body_bytes (a search or answer request is a few hundred bytes).
     max_body_bytes: int = 16 * 1024 * 1024
+    max_small_body_bytes: int = 64 * 1024
 
     @property
     def is_local(self) -> bool:

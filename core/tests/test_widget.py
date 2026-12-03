@@ -171,3 +171,26 @@ async def test_the_demo_page_does_not_exist_outside_local(
         async with make_client(app) as c:
             assert (await c.get("/demo/demo")).status_code == 404, env
             assert (await c.get("/widget/ai-search.js")).status_code == 200, env
+
+
+async def test_a_served_file_is_read_again_only_when_it_changes(
+    widget_client: httpx.AsyncClient, widget_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[str] = []
+    read_bytes = Path.read_bytes
+
+    def counting(self: Path) -> bytes:
+        reads.append(self.name)
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+
+    first = await widget_client.get("/widget/session.js")
+    again = await widget_client.get("/widget/session.js")
+    assert first.headers["etag"] == again.headers["etag"] and reads == ["session.js"]
+
+    (widget_dir / "session.js").write_text("export const x = 22;\n")  # another size and time
+    changed = await widget_client.get("/widget/session.js")
+    assert changed.text == "export const x = 22;\n"
+    assert changed.headers["etag"] != first.headers["etag"]
+    assert reads == ["session.js", "session.js"]

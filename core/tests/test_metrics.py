@@ -67,3 +67,17 @@ async def test_dependency_gauge_follows_the_index_and_is_fresh_at_every_scrape(
     text = (await client.get("/metrics")).text  # no /health call in between
     assert sample(text, "aisearch_dependency_up", dependency="index") == 0
     assert sample(text, "aisearch_dependency_up", dependency="llm") == 1
+
+
+async def test_a_route_label_is_the_template_even_when_a_parameter_repeats_part_of_it(
+    client: httpx.AsyncClient, tenant: TenantKeys
+) -> None:
+    # The generation "complete" appears twice in the path: a label rebuilt by searching the path
+    # for the parameter value would put the placeholder in the wrong place.
+    await client.post("/v1/reindex/complete:complete", headers=bearer(tenant.secret))
+    await client.get("/health")
+    text = (await client.get("/metrics")).text
+    assert 'route="/v1/reindex/{generation}:complete"' in text
+    assert "complete:complete" not in text
+    # The prefix of /v1 is part of the label, so /v1/health and /health stay apart.
+    assert 'route="/health"' in text

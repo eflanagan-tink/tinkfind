@@ -1,11 +1,16 @@
-"""Dependency probes shared by ``/v1/health``, ``/health`` and ``/ready``."""
+"""Dependency probes shared by ``/v1/health``, ``/health``, ``/ready`` and ``/metrics``.
+
+:class:`HealthMonitor` runs them and keeps the result for a few seconds, so a monitor polling
+every endpoint (and Prometheus scraping ``/metrics``) costs one round of probes, not one each.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from typing import Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import text
 
@@ -13,7 +18,9 @@ from aisearch import __version__
 from aisearch.api.schemas import Health, HealthDependencies
 from aisearch.logconfig import get_logger
 from aisearch.models import DependencyStatus
-from aisearch.services import Services
+
+if TYPE_CHECKING:
+    from aisearch.services import Services
 
 log = get_logger(__name__)
 
@@ -67,3 +74,38 @@ async def check_health(services: Services) -> Health:
         version=__version__,
         dependencies=HealthDependencies(index=index, llm=llm),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class HealthReport:
+    health: Health  # the index and the LLM
+    tenant_store: DependencyStatus
+
+
+class HealthMonitor:
+    """The latest :class:`HealthReport`, at most ``ttl`` seconds old (``0``: probe every time).
+    One caller probes at a time; those who arrive meanwhile share its result."""
+
+    def __init__(
+        self, services: Services, *, ttl: float, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self._services = services
+        self._ttl = ttl
+        self._clock = clock
+        self._report: HealthReport | None = None
+        self._fresh_until = float("-inf")
+        self._lock = asyncio.Lock()
+
+    async def report(self) -> HealthReport:
+        if self._report is not None and self._clock() < self._fresh_until:
+            return self._report
+        async with self._lock:
+            if self._report is not None and self._clock() < self._fresh_until:
+                return self._report
+            timeout = self._services.settings.health_timeout_seconds
+            health, store = await asyncio.gather(
+                check_health(self._services), tenant_store_status(self._services, timeout)
+            )
+            self._report = HealthReport(health, store)
+            self._fresh_until = self._clock() + self._ttl
+            return self._report

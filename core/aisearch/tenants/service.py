@@ -94,6 +94,12 @@ class TenantService:
     def list_tenants(self) -> list[Tenant]:
         return list(self.session.scalars(select(Tenant).order_by(Tenant.created_at, Tenant.id)))
 
+    def enabled_domains(self) -> frozenset[str]:
+        """The registered domains of every enabled site (entries as stored; ``*.`` for
+        subdomains). Reads the one column, not the tenants."""
+        rows = self.session.scalars(select(Tenant.allowed_domains).where(Tenant.enabled.is_(True)))
+        return frozenset(domain for domains in rows for domain in domains)
+
     def get_tenant(self, ref: str) -> Tenant:
         """Look up by id (``ten_...``) or slug."""
         tenant = self.session.scalar(

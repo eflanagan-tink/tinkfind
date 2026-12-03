@@ -1,19 +1,21 @@
 """FastAPI dependencies: the wired services and the authentication of each endpoint.
 
-Use ``Depends(secret_principal)`` on write endpoints and ``Depends(search_principal)`` or
-``Depends(answer_principal)`` on the read endpoints. They authenticate (401 or 403), then apply
-the rate limits (429), and return the :class:`~aisearch.auth.Principal`, all before the request
-body is validated.
+Use ``SecretPrincipal`` (or ``BulkPrincipal``) on write endpoints and ``SearchPrincipal`` or
+``AnswerPrincipal`` on the read endpoints. They authenticate (401 or 403), then apply the rate
+limits (429), and return the :class:`~aisearch.auth.Principal`, all before the request body is
+validated. The read ones then check the body's ``locale`` against the site's (422).
 """
 
 from __future__ import annotations
 
-from typing import Annotated
+from collections.abc import Callable
+from typing import Annotated, Any
 
 from fastapi import Depends, Request, Security
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
+from aisearch.api.schemas import AnswerRequest, SearchRequest
 from aisearch.auth import Principal, authenticate
 from aisearch.db import session_scope
 from aisearch.ratelimit.identity import resolve_visitor_ip
@@ -72,55 +74,57 @@ async def _principal(
     return principal
 
 
-async def secret_principal(
-    request: Request,
-    services: ServicesDep,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer)] = None,
-    search_key: Annotated[str | None, Security(_search_key)] = None,
+def _authenticated(*, allow_public: bool, endpoint: Endpoint | None) -> Callable[..., Any]:
+    """A dependency that authenticates (401, 403) and applies the rate limits of ``endpoint``
+    (429), before the request body is validated. The two key schemes are declared as
+    parameters so they appear in the generated OpenAPI."""
+
+    async def dependency(
+        request: Request,
+        services: ServicesDep,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer)] = None,
+        search_key: Annotated[str | None, Security(_search_key)] = None,
+    ) -> Principal:
+        return await _principal(
+            request,
+            services,
+            credentials,
+            search_key,
+            allow_public=allow_public,
+            endpoint=endpoint,
+        )
+
+    return dependency
+
+
+# The paths a public key may call, and so the only ones CORS preflights are answered for.
+PUBLIC_KEY_PATHS = frozenset({"/v1/search", "/v1/answer"})
+
+# Secret site key only (writes, deletes, reindex): a valid public key gets 403. Bulk adds the
+# per-site ingestion limit.
+SecretPrincipal = Annotated[Principal, Depends(_authenticated(allow_public=False, endpoint=None))]
+BulkPrincipal = Annotated[Principal, Depends(_authenticated(allow_public=False, endpoint="bulk"))]
+# Secret key (from the plugin proxy) or public key (from an allowed origin), with the limits of
+# the endpoint.
+_search_auth = _authenticated(allow_public=True, endpoint="search")
+_answer_auth = _authenticated(allow_public=True, endpoint="answer")
+
+
+async def _search_principal(
+    principal: Annotated[Principal, Depends(_search_auth)], body: SearchRequest
 ) -> Principal:
-    """Secret site key only (writes, deletes, reindex). A valid public key gets 403."""
-    return await _principal(
-        request, services, credentials, search_key, allow_public=False, endpoint=None
-    )
+    principal.require_locale(body.locale)  # 422 when the site does not serve the locale
+    return principal
 
 
-async def bulk_principal(
-    request: Request,
-    services: ServicesDep,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer)] = None,
-    search_key: Annotated[str | None, Security(_search_key)] = None,
+async def _answer_principal(
+    principal: Annotated[Principal, Depends(_answer_auth)], body: AnswerRequest
 ) -> Principal:
-    """Secret site key only, plus the per-site ingestion limit."""
-    return await _principal(
-        request, services, credentials, search_key, allow_public=False, endpoint="bulk"
-    )
+    principal.require_locale(body.locale)
+    return principal
 
 
-async def search_principal(
-    request: Request,
-    services: ServicesDep,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer)] = None,
-    search_key: Annotated[str | None, Security(_search_key)] = None,
-) -> Principal:
-    """Secret key (from the plugin proxy) or public key (from an allowed origin); search limits."""
-    return await _principal(
-        request, services, credentials, search_key, allow_public=True, endpoint="search"
-    )
-
-
-async def answer_principal(
-    request: Request,
-    services: ServicesDep,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer)] = None,
-    search_key: Annotated[str | None, Security(_search_key)] = None,
-) -> Principal:
-    """Same as search, with the answer limits."""
-    return await _principal(
-        request, services, credentials, search_key, allow_public=True, endpoint="answer"
-    )
-
-
-SecretPrincipal = Annotated[Principal, Depends(secret_principal)]
-BulkPrincipal = Annotated[Principal, Depends(bulk_principal)]
-SearchPrincipal = Annotated[Principal, Depends(search_principal)]
-AnswerPrincipal = Annotated[Principal, Depends(answer_principal)]
+# The read endpoints also check the request's locale against the site's, here, so a handler
+# cannot skip it. Authentication still runs before the body is validated.
+SearchPrincipal = Annotated[Principal, Depends(_search_principal)]
+AnswerPrincipal = Annotated[Principal, Depends(_answer_principal)]

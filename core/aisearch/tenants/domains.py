@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from aisearch.extract.urls import host_of, normalize_url
 
@@ -33,7 +34,7 @@ def origin_host(origin: str | None) -> str | None:
     return host_of(url).rstrip(".") or None if url else None
 
 
-def host_allowed(host: str | None, allowed_domains: list[str]) -> bool:
+def host_allowed(host: str | None, allowed_domains: Iterable[str]) -> bool:
     if not host:
         return False
     for entry in allowed_domains:

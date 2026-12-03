@@ -26,5 +26,4 @@ _errors = {code: {"model": Problem} for code in (400, 401, 403, 422, 429, 503)}
 async def search(
     body: SearchRequest, principal: SearchPrincipal, services: ServicesDep
 ) -> SearchResponse:
-    principal.require_locale(body.locale)
     return await run_search(services, principal.site, body)

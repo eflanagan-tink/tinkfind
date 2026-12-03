@@ -76,6 +76,7 @@ def make_settings() -> Callable[..., Settings]:
             "index_backend": "fake",
             "log_level": "WARNING",
             "rate_limit_salt": "test-salt",
+            "health_cache_seconds": 0,  # tests flip a dependency and look again
         }
         values.update(overrides)
         return Settings(_env_file=None, **values)  # type: ignore[arg-type]

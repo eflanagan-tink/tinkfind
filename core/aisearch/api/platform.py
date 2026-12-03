@@ -8,14 +8,11 @@ unversioned endpoints.
 
 from __future__ import annotations
 
-import asyncio
-
 from fastapi import APIRouter, Response
 from fastapi.responses import JSONResponse
 
 from aisearch import __version__
 from aisearch.api.deps import ServicesDep
-from aisearch.health import check_health, tenant_store_status
 from aisearch.metrics import CONTENT_TYPE
 
 router = APIRouter(include_in_schema=False)
@@ -24,13 +21,12 @@ router = APIRouter(include_in_schema=False)
 @router.get("/health")
 async def health(services: ServicesDep) -> JSONResponse:
     """Liveness including every dependency: index, LLM and the tenant store."""
-    timeout = services.settings.health_timeout_seconds
-    overall, store = await asyncio.gather(
-        check_health(services), tenant_store_status(services, timeout)
+    report = await services.health_monitor.report()
+    body = report.health.model_dump(mode="json", exclude_none=True)
+    body["dependencies"]["tenant_store"] = report.tenant_store.model_dump(
+        mode="json", exclude_none=True
     )
-    body = overall.model_dump(mode="json", exclude_none=True)
-    body["dependencies"]["tenant_store"] = store.model_dump(mode="json", exclude_none=True)
-    if store.status == "down":
+    if report.tenant_store.status == "down":
         body["status"] = "down"
     return JSONResponse(
         body,
@@ -42,11 +38,8 @@ async def health(services: ServicesDep) -> JSONResponse:
 @router.get("/ready")
 async def ready(services: ServicesDep) -> JSONResponse:
     """Can this node take traffic? Needs the index and the tenant store; the LLM is optional."""
-    timeout = services.settings.health_timeout_seconds
-    overall, store = await asyncio.gather(
-        check_health(services), tenant_store_status(services, timeout)
-    )
-    ok = overall.dependencies.index.status == "up" and store.status == "up"
+    report = await services.health_monitor.report()
+    ok = report.health.dependencies.index.status == "up" and report.tenant_store.status == "up"
     return JSONResponse(
         {"ready": ok, "version": __version__},
         status_code=200 if ok else 503,
@@ -56,10 +49,8 @@ async def ready(services: ServicesDep) -> JSONResponse:
 
 @router.get("/metrics")
 async def metrics(services: ServicesDep) -> Response:
-    # Probing sets aisearch_dependency_up, so the gauge is as fresh as the scrape (the probes are
-    # cheap and bounded by the health timeout; the LLM probe makes no call).
-    await asyncio.gather(
-        check_health(services),
-        tenant_store_status(services, services.settings.health_timeout_seconds),
-    )
+    # Probing sets aisearch_dependency_up, so the gauge is as fresh as the shared probe result
+    # (a few seconds at most; the probes are bounded by the health timeout and the LLM probe makes
+    # no call).
+    await services.health_monitor.report()
     return Response(services.metrics.render(), media_type=CONTENT_TYPE)

@@ -45,7 +45,6 @@ async def answer(
     request: Request,
     retrieve: Annotated[Retrieve, Depends(get_retrieve)],
 ) -> StreamingResponse:
-    principal.require_locale(body.locale)
     prepared = await prepare_answer(
         services,
         principal,

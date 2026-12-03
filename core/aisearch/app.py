@@ -20,8 +20,10 @@ from aisearch.api.middleware import (
     CorsMiddleware,
     RequestContextMiddleware,
 )
+from aisearch.api.origins import OriginPolicy
 from aisearch.api.problems import register_problem_handlers
 from aisearch.api.v1 import router as v1_router
+from aisearch.api.v1.documents import LARGE_BODY_ROUTES
 from aisearch.config import Settings, check_startup
 from aisearch.db import create_tables
 from aisearch.logconfig import configure_logging, get_logger
@@ -68,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.services = services
     app.state.settings = settings
+    origins = OriginPolicy(services.session_factory)
 
     register_problem_handlers(app)
     app.include_router(v1_router)
@@ -75,7 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin.router)
     widget_dir = settings.widget_dir or DEFAULT_WIDGET_DIR
     if widget_dir.is_dir():
-        app.state.widget = widget.WidgetAssets(widget_dir, services.session_factory)
+        app.state.widget = widget.WidgetAssets(widget_dir, origins)
         app.include_router(widget.router)
     else:
         log.warning("widget_dir_missing", widget_dir=str(widget_dir))
@@ -83,8 +86,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(demo.router)
 
     # The last one added is the outermost.
-    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
-    app.add_middleware(CorsMiddleware)
+    app.add_middleware(
+        BodyLimitMiddleware,
+        max_bytes=settings.max_body_bytes,
+        small_max_bytes=settings.max_small_body_bytes,
+        large_routes=LARGE_BODY_ROUTES,
+    )
+    app.add_middleware(CorsMiddleware, origins=origins)
     app.add_middleware(RequestContextMiddleware, metrics=services.metrics)
     return app
 
