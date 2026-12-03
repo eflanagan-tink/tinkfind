@@ -77,7 +77,7 @@ Goal: lock the decisions that are expensive to change later, before any code is 
 
 **Deliverables**
 
-- [ ] VIA Rail agreement to use their content and search query logs for the eval set; logs reviewed for personal information before use (Law 25)
+- [ ] VIA Rail agreement to use their content and search query logs for the eval set; logs reviewed for personal information before use (Law 25). Update 2026-12-03 (project owner): a local instance of the VIA Rail site, provided by the owner, replaces the agreement for development; the eval set is built from that instance's content, with queries written from the content and approved by the owner. The agreement, the search-log collection and the PII log review stay as a later step if logs become available.
 - [ ] ADR: core service language and framework (e.g. Python/FastAPI vs Node/Fastify)
 - [ ] ADR: Elasticsearch as default index (self-hosted, Basic licence: fusion and rerank in the core, no ELSER or inference endpoints), one index per site behind an alias, and choice of embedding model
 - [ ] ADR: widget traffic through a plugin proxy: proxy routes, streamed answers passed through without buffering (PHP-FPM, Apache, Varnish), end-user IP forwarded for per-visitor rate limits
@@ -203,7 +203,7 @@ These apply in every phase and are checked at each exit gate.
 - **Pilot:** VIA Rail for Phases 1 and 2. The site runs Drupal 11 (checked on its response headers), so the Phase 2 module targets it directly.
 - **In-house LLM:** its capabilities (context window, streaming, FR quality, hosting location) are not known yet; the Phase 0 LLM ADR finds them out. Its role is fixed: organise results and summarise their content.
 - **Delivery:** per client project, not a standalone product.
-- **Ownership and approvals:** an `admin` role owns the service and makes and approves changes to prompts and production settings. Every approval is signed (who, date, prompt or config version) and recorded with the change; an admin never approves their own change, so at least two people hold the role.
+- **Ownership and approvals:** an `admin` role owns the service and makes and approves changes to prompts and production settings. Every approval is signed (who, date, prompt or config version) and recorded with the change; an admin never approves their own change, so at least two people hold the role. Interim rule (project owner, 2026-12-03): there is one admin for now, the project owner, so the "never approve your own change" rule cannot apply. This is an accepted, temporary deviation that ends when a second admin is named; until then the project owner approves.
 
 **Next steps**
 

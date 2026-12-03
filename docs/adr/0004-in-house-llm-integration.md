@@ -1,23 +1,37 @@
-# ADR-0004: In-house LLM integration (decision framework)
+# ADR-0004: LLM integration (provider interface; Claude interim, in-house LLM later)
 
 Date: 2026-12-03
 Status: Proposed
 
 ## Context
 
-The plan fixes the LLM's role but not how the in-house LLM is exposed: **its endpoint, auth, context window, streaming support, hosting location and FR/EN quality are not known yet** (plan: Decisions). This ADR sets the framework and the questions to answer. It is not complete until the TBD fields below are filled in and the acceptance criteria are measured. Nothing here is a fact about the LLM.
+The plan fixes the LLM's role but not how the in-house LLM is exposed: **its endpoint, auth, context window, streaming support, hosting location and FR/EN quality are not known yet** (plan: Decisions), and the in-house LLM is not accessible yet. This ADR sets the provider interface, the interim provider (Claude) and the questions to answer for the in-house LLM. The in-house part is not complete until the TBD fields below are filled in and the acceptance criteria are measured. Nothing in the TBD table is a fact about the in-house LLM.
 
 **Fixed role (not up for decision):** the LLM does two jobs only: (1) organise the search results (group and order them) and (2) summarise the content of the top results, with citations. It never answers from its own knowledge. Indexed content and LLM output are both treated as untrusted (OWASP LLM01 and LLM05).
 
 ## Decision
 
-1. The core talks to the LLM only through an **`LLMProvider` interface**: organise-and-summarise (query, chunks, locale) returning a stream of events, `health`, and token and cost accounting. No provider-specific code outside the adapter.
-2. The first adapter targets the in-house LLM once the facts below are known. A second adapter for a **fallback model** must be possible by configuration, with no core changes.
-3. The core enforces the role: prompts are versioned, supply only retrieved chunks, and require citations by chunk id; the core drops any citation or link not in the site's index. Prompt and production-setting changes follow the `admin` approval rule in the plan.
-4. **Degraded mode:** when the LLM is down, slow or over budget, `/v1/answer` returns plain ranked results (as `/v1/search` does) and flags this in the stream (the `degraded` flag and `reason` on the `results` and `done` events, see `docs/api/openapi.yaml`). Answers stay behind a feature flag until the acceptance criteria pass.
-5. No personal information goes into prompts or logs. Data residency follows the hosting answer below.
+1. The core talks to the LLM only through an **exchangeable `LLMProvider` interface**: organise-and-summarise (query, chunks, locale) returning a stream of events, `health`, and token and cost accounting. No provider-specific code outside the adapter.
+2. **Claude is the interim provider.** Decided by the project owner, 2026-12-03. The first implementation is Claude through the Anthropic API, using the official `anthropic` Python SDK:
+   - default model `claude-opus-5-5`, configurable per site;
+   - streaming responses, mapped to the interface's event stream;
+   - `output_config.effort` set to `low` for latency. Thinking on Opus 5.5 cannot be disabled, so effort is the control. Thinking tokens are billed as output tokens, so the output cap (governance section 3) must account for them.
+3. **The in-house LLM is a second implementation of the same interface** once it is accessible. Switching provider is configuration, not a core change. A further adapter for a fallback model stays possible the same way. The in-house TBD table below applies to that implementation.
+4. The core enforces the role: prompts are versioned, supply only retrieved chunks, and require citations by chunk id; the core drops any citation or link not in the site's index. Prompt and production-setting changes follow the `admin` approval rule in the plan.
+5. **Degraded mode:** when the LLM is down, slow or over budget, `/v1/answer` returns plain ranked results (as `/v1/search` does) and flags this in the stream (the `degraded` flag and `reason` on the `results` and `done` events, see `docs/api/openapi.yaml`). Answers stay behind a feature flag until the acceptance criteria pass.
+6. No personal information goes into prompts or logs. Queries are redacted for PII before they are sent to any provider (governance section 6).
 
-### Facts to find out
+### Data residency with the interim provider (Law 25 / PIPEDA)
+
+With Claude, search queries and page excerpts are sent to Anthropic's API and processed outside Canada. Decided by the project owner, 2026-12-03. That is acceptable for local development and QA on public content, with queries redacted for PII before sending (governance). Production use for a client needs the privacy sign-off and is an open decision (docs/README.md). Until then the in-house LLM, or answers switched off for that client, is the production path.
+
+### Cost with the interim provider
+
+Claude Opus 5.5: $4 per million input tokens, $20 per million output tokens. At the governance caps (6,000 input, 500 output) an answer costs at most about $0.034.
+
+### Facts to find out (for the in-house provider)
+
+These apply to the in-house LLM implementation. None is a fact yet. For Claude the facts are documented by the vendor and not repeated here.
 
 | Item | Why it matters | Value |
 | --- | --- | --- |
@@ -53,15 +67,16 @@ The LLM is accepted for answers only if it meets every target in both languages.
 ## Consequences
 
 - Easier: the LLM can change or fall back without touching retrieval or the API contract; search ships even if the LLM is not ready.
-- Harder: Phase 1 `/v1/answer` is blocked on this ADR's facts; the streaming design changes if the LLM cannot stream.
+- Harder: the streaming design changes if a provider cannot stream; production on Claude is blocked on the privacy sign-off, and production on the in-house LLM on this ADR's facts.
 - Risk: the in-house LLM may be too weak in FR or too slow. Mitigation: fallback adapter, feature flag, degraded mode.
-- This ADR is ready for approval only once every TBD is replaced by a fact or an explicit decision, with the eval results attached.
+- The interim-provider decision is made; the ADR stays `Proposed` until the project owner approves it. The in-house section is ready for approval only once every TBD is replaced by a fact or an explicit decision, with the eval results attached.
 
 ## Alternatives Considered
 
 | Option | Status |
 | --- | --- |
 | In-house LLM only, no fallback | Rejected: single point of failure; degraded mode is the minimum |
-| Third-party hosted LLM as fallback | Only if governance and Law 25 review allow; data would leave Tink hosting. TBD with the governance answers |
+| Third-party hosted LLM (Claude) as the interim provider | Chosen for development and QA on public content (decided 2026-12-03); production use needs the privacy sign-off |
+| Third-party hosted LLM as a later fallback in production | Only if governance and Law 25 review allow; data would leave Tink hosting. Open decision |
 | Self-hosted open model as fallback | Candidate; evaluate on the same eval set |
 | No LLM (search only) | The fallback state, not the goal |

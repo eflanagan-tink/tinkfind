@@ -19,15 +19,15 @@ Scope of the LLM: two jobs only, organising the search results and summarising t
 
 | # | Area | Rule or value | Status | Owner |
 | --- | --- | --- | --- | --- |
-| 1 | Approvers | `admin` role, at least two named people (see section 2). Names: `TBD`, `TBD`. A third name is recommended so approvals continue when one admin is away. | Standard (two people); Proposal (third) | Tech lead names them |
-| 2 | Approvals | Every change to a prompt or to a production setting is signed: who, date, prompt or config version. Recorded with the change. An admin never approves their own change. See section 2. | Standard | `admin` role |
+| 1 | Approvers | `admin` role. Interim: one admin, the project owner (decided 2026-12-03). The standard of at least two named people is not met until a second admin is named; a third is recommended after that. See section 2. | Standard (two people), accepted temporary deviation (one admin); Proposal (third) | Project owner (interim), then tech lead names the others |
+| 2 | Approvals | Every change to a prompt or to a production setting is signed: who, date, prompt or config version. Recorded with the change. An admin never approves their own change, except under the interim one-admin deviation in section 2 (the project owner approves until a second admin is named). | Standard; accepted temporary deviation | `admin` role |
 | 3 | Cost SLO per request | Token budget per answer and a cost-per-answer target, see section 3. Dollar target: `TBD`. | Proposal (token caps); TBD (dollar value) | Tech lead and product owner |
 | 4 | Rate limits per tenant | Search 300 req/min, answer 60 req/min, plus a daily token budget per tenant. See section 4. | Proposal | `admin` role |
 | 5 | Rate limits per visitor | Search 30 req/min, answer 6 req/min, 100 answers/day, keyed on the end-user IP forwarded in `X-End-User-IP`. See section 4. | Proposal | `admin` role |
 | 6 | Fallback behaviour | Plain ranked results (degraded mode) when the LLM is down, slow or over budget; staged degradation for the other dependencies. See section 5. | Standard (degraded mode); Proposal (triggers and thresholds) | Core service owner |
 | 7 | PII redaction, prompts | Redact the visitor's query before it enters a prompt, a cache key, or any log. Fail closed. See section 6. | Standard (rule); Proposal (mechanism) | Core service owner |
 | 8 | PII redaction, logs | No PII in logs, metric labels or trace attributes. Log IDs, hashes and counts. Redact at the logger. | Standard | Core service owner |
-| 9 | Data residency | All components on Tink hosting in the Quebec datacenters (KO, IDS). No third-party LLM or embedding API. In-house LLM location to be confirmed in its ADR. See section 7. | Standard (plan: data stays on our hosting); TBD (LLM location, privacy officer, PIA) | Tech lead, Privacy Officer |
+| 9 | Data residency | Production target: all components on Tink hosting in the Quebec datacenters (KO, IDS), no third-party embedding API. Interim exception (decided 2026-12-03): the LLM is Claude through the Anthropic API, processed outside Canada, acceptable for local development and QA on public content with queries redacted for PII before sending. Production use for a client needs the privacy sign-off (open decision). See section 7. | Standard (plan: data stays on our hosting); accepted interim exception (dev and QA); TBD (production sign-off, privacy officer, PIA) | Project owner, Tech lead, Privacy Officer |
 | 10 | Query-log retention | Redacted query text 90 days; aggregates without visitor identifiers 13 months. See section 8. | Proposal; TBD (confirmation by the Privacy Officer and VIA Rail) | Privacy Officer, `admin` role |
 | 11 | Prompt versioning | Prompts are files in Git, versioned, shipped inside the build artifact, and logged per request. See section 9. | Standard (plan: prompts versioned, admin sign-off); Proposal (mechanics) | Core service owner |
 | 12 | Cost alert | Alert at 2x normal burn over 1 hour. See section 10. | Standard (threshold); Proposal (definition of "normal") | Core service owner, on-call |
@@ -36,7 +36,11 @@ Scope of the LLM: two jobs only, organising the search results and summarising t
 
 Source: plan, Decisions ("Ownership and approvals") and Cross-cutting "Quality".
 
-**Role.** The `admin` role owns the service and makes and approves changes to prompts and production settings. At least two people hold it. Names: `TBD`, `TBD` (and, proposed, a third `TBD`). The names are an open point for the tech lead (plan next steps: "Name at least two people for the `admin` role"). Until they are named, no prompt or production-setting change can be approved, so none ships.
+**Role.** The `admin` role owns the service and makes and approves changes to prompts and production settings. The standard is at least two people.
+
+**Interim: one admin.** Decided by the project owner, 2026-12-03. There is one admin for now, the project owner. The rule "an admin never approves their own change" cannot apply with one admin, so it is recorded here as an **accepted, temporary deviation that ends when a second admin is named**. Until then the project owner approves every change, including the ones they author, and each approval is still signed and recorded as below, with the author and approver fields showing the same person. The record is what keeps the deviation visible and auditable. When a second admin is named, the rule applies again from that date and the pipeline check below is switched on.
+
+**Admin account and bootstrap.** Decided by the project owner, 2026-12-03. Local development seeds an account `admin` / `admin`. Every other environment (QA, PP, PROD) must refuse to start while the admin password is the default or unset; the password is set at bootstrap from a secret (Vault, hosting.md section 9). The local default must never reach a hosted environment, and the start-up refusal is tested.
 
 **What needs an approval** (proposal for the scope of "production settings"):
 
@@ -54,7 +58,7 @@ approval:
   subject: prompt answer-summarise@1.3.0     # or: config <repo>@<git sha>
   change_ref: <ticket key and PR link>
   author: <admin or developer who made the change>
-  approver: <admin, never the author>
+  approver: <admin; never the author once a second admin exists (interim: the project owner)>
   date: <ISO 8601, UTC>
   version: <prompt version or git sha of the approved config>
   eval_run: <link to the eval suite run on this exact version>
@@ -65,24 +69,24 @@ approval:
 **Mechanics (proposal):**
 
 - The approval is a pull-request approval by an `admin`, plus a signed Git tag (`git tag -s`, per Tink's signed release tags) on the approved commit, made by the approver. The tag name carries the version. The record above is committed with the change so it travels with it.
-- The pipeline checks that the approver is an `admin`, is not the commit author, and that the tag signature verifies. A missing or self-approved record fails the build. A named-env gate silently passes a build with no statuses, so the check must fail when the record is absent, not skip.
+- The pipeline checks that the approver is an `admin`, that the tag signature verifies and, once a second admin is named, that the approver is not the commit author. While there is one admin the self-approval check is off by configuration, and the deviation is stated in the record. A missing record fails the build. A named-env gate silently passes a build with no statuses, so the check must fail when the record is absent, not skip.
 - Pipeline-repo config changes keep their own rule (a designated maintainer approves, added as reviewer at creation). That is in addition to the `admin` approval, not instead of it.
-- An admin who authored a change cannot approve it even when no other admin is available. Emergency exception: redeploying the previous, already-approved version (rollback) needs no new approval. A forward change waits for a second admin. This is why a third named admin is recommended.
-- Approver changes (who holds `admin`) are themselves recorded and approved by the tech lead.
+- Once a second admin exists, an admin who authored a change cannot approve it even when no other admin is available. Emergency exception: redeploying the previous, already-approved version (rollback) needs no new approval. A forward change waits for another admin. This is why a third named admin is recommended.
+- Approver changes (who holds `admin`) are themselves recorded and approved by the tech lead (interim: the project owner).
 
 ## 3. Cost SLO per request
 
-Cost is tokens times a unit rate. With a self-hosted LLM the rate is the amortised hosting cost per token, which is unknown until the LLM ADR gives the hardware and throughput. So the SLO has a fixed part (tokens, which we can set now) and a derived part (dollars, `TBD`).
+Cost is tokens times a unit rate. With the interim provider (Claude Opus 5.5, ADR-0004) the rate is the published price: $4 per million input tokens and $20 per million output tokens. With a self-hosted in-house LLM the rate would be the amortised hosting cost per token, unknown until that LLM is accessible. So the SLO has a fixed part (tokens, which we can set now) and a derived part (dollars).
 
 | Item | Value | Status |
 | --- | --- | --- |
 | Max input tokens per answer (prompt, instructions, retrieved chunks) | 6,000 (8 chunks of about 256 tokens, the planning chunk size in hosting.md section 4.4, is about 2,000 tokens, which leaves room for instructions and longer chunks; revisit when chunk size and the LLM context window are known) | Proposal |
-| Max output tokens per answer | 500 | Proposal |
+| Max output tokens per answer | 500. With Claude, thinking tokens are billed and counted as output and cannot be disabled on Opus 5.5 (effort `low` limits them), so the cap and the effort setting must be checked together on the eval set; a cap that thinking exhausts would truncate or reject answers. | Proposal |
 | Chunks sent to the LLM | Top 8 after rerank | Proposal |
 | Hard enforcement | The core truncates or refuses at the cap. It never trusts the LLM to stop. | Proposal |
-| Cost per answer (target and ceiling) | `TBD` in the Phase 0 targets ("cost per answer, numbers set by the team"). `targets.md` proposes a ceiling of 2x the median measured in the LLM ADR. | TBD |
+| Cost per answer (target and ceiling) | Target `TBD` in the Phase 0 targets ("cost per answer, numbers set by the team"). `targets.md` proposes a ceiling of 2x the median measured in the LLM ADR. Worst case at the caps with Opus 5.5: 6,000 x $4 / 1M + 500 x $20 / 1M = $0.024 + $0.010 = about $0.034 per answer. The typical answer is lower and is measured, not assumed. | TBD (target); Standard (price list) |
 | Cost per search-only request | Tracked separately (CPU and GPU time for embedding and rerank, no LLM tokens) | Proposal |
-| Measurement | `cost_per_request = tokens_in x rate_in + tokens_out x rate_out`, computed from the token counters. Rates are config (approved, section 2). | Proposal |
+| Measurement | `cost_per_request = tokens_in x rate_in + tokens_out x rate_out`, computed from the token counters. Rates are config (approved, section 2): $4 and $20 per million tokens for Opus 5.5 today, replaced by the in-house rate if that provider is used. | Proposal |
 | Levers | Cache frequent queries (key includes locale, index generation and prompt version, short TTL, invalidated on every write to the site), right-size the model, tighten caps. | Proposal |
 
 The cost per answer is measured on the eval set at each gate (hosting.md) and is part of the exit criteria of Phase 1.
@@ -135,7 +139,7 @@ Principle: no PII in prompts or logs (plan, Privacy). Visitors type free text in
 
 | Surface | Rule | Status |
 | --- | --- | --- |
-| Query before the LLM | Redact the visitor's query before building the prompt. The prompt uses a placeholder (for example `[EMAIL]`). Retrieval may use the redacted form so the placeholder never matches content. | Proposal |
+| Query before the LLM | Redact the visitor's query before building the prompt and before it is sent to any provider; with Claude this is the control for data leaving Canada (section 7). The prompt uses a placeholder (for example `[EMAIL]`). Retrieval may use the redacted form so the placeholder never matches content. | Proposal |
 | Detector | Pattern-based first (email, phone, payment card with Luhn check, postal code, government ID formats), plus client-specific patterns (VIA Rail booking or reservation number format: `TBD`, from VIA Rail). Whether to add a name-entity model: `TBD`, decided by what the eval set shows. | Proposal; TBD (client formats, NER) |
 | Fail mode | Fail closed (section 5, `redaction_error`). | Proposal |
 | Application logs | Structured logs carry `timestamp`, `level`, `message`, `request_id`, `service_name`. They carry tenant ID, document IDs, token counts, `prompt_version`, `locale`, durations. They do not carry query text, prompts or completions. | Standard (no PII in logs; log IDs) |
@@ -143,7 +147,7 @@ Principle: no PII in prompts or logs (plan, Privacy). Visitors type free text in
 | Prompt and completion capture | Off in INT, QA, PP, PROD by default. A time-boxed debug capture is allowed only on synthetic eval traffic, in INT or QA, approved as a production setting (section 2) and never in PROD. | Proposal |
 | Metric labels, trace attributes | No query text, no IDs of visitors, no request IDs in metric labels (RED metrics stay bounded). No prompt text in span attributes. | Standard |
 | Error trackers, dashboards, alert payloads | Opaque IDs only. | Standard |
-| Eval set | VIA Rail's search logs are reviewed for personal information before use and the set is committed only after review (Phase 0 deliverable, Law 25). | Standard |
+| Eval set | Current method: queries written from the content of a local VIA Rail instance, no personal data, approved by the project owner. If search logs become available later, they are reviewed for personal information before use and the set is committed only after review (Law 25). | Standard |
 | Redact where | At the logger and at the prompt builder, not downstream in Loki. | Standard |
 
 ## 7. Data residency (Law 25 and PIPEDA)
@@ -153,15 +157,16 @@ Plan: data stays on our hosting (Law 25 / PIPEDA). Tink is typically the process
 | Item | Position | Status |
 | --- | --- | --- |
 | Where the service runs | Tink-hosted Rocky Linux VMs in KO (Boucherville) and IDS (Ile-des-Soeurs), both in Quebec. INT and QA in KO, PP and PROD in IDS (hosting.md). | Standard (datacenter split) |
-| Embeddings and reranker | Self-hosted open models on those VMs. No text leaves Tink hosting for embedding. | Standard (plan) |
-| In-house LLM | Hosting location is unknown until the LLM ADR. If it is not in KO or IDS, personal information (even redacted queries) flowing to it is a transfer outside Quebec and needs a transfer assessment first. Block go-live until the ADR states the location. | TBD |
-| External LLM or SaaS APIs | None. A fallback model behind the provider interface (plan risk table) must meet the same residency rule or it is not allowed. | Standard |
+| Embeddings and reranker | Self-hosted open models on those VMs (in development, local stand-ins, ADR-0002). No text leaves Tink hosting for embedding. | Standard (plan) |
+| Interim LLM: Claude through the Anthropic API | Decided by the project owner, 2026-12-03. Search queries and page excerpts are sent to Anthropic's API and processed outside Canada. Acceptable for local development and QA on public content. Queries are redacted for PII before sending (section 6). Production use for a client needs the privacy sign-off first; it is an open decision. | Accepted interim exception (dev and QA); TBD (production sign-off) |
+| In-house LLM | Not accessible yet. Hosting location is unknown until it is. If it is not in KO or IDS, personal information (even redacted queries) flowing to it is a transfer outside Quebec and needs a transfer assessment first. Block production go-live until the ADR states the location. | TBD |
+| Other external LLM or SaaS APIs | None beyond the interim exception above. Any further provider behind the provider interface (plan risk table) must meet the residency rule or have its own sign-off. | Standard |
 | Backups and snapshots | Stay within Tink's Quebec datacenters, copied to the opposite datacenter only (hosting.md). | Proposal |
 | PIA | A privacy impact assessment before deploying a system that processes personal information. Query text can contain it, so the PIA is required before Phase 1 goes beyond synthetic traffic. | Standard (rule); TBD (owner, template) |
 | Privacy Officer, PIA template, sub-processor list, cross-border register | Not documented in Tink's standards. Report as gaps. | TBD |
 | Notice to visitors | The widget labels generated summaries as AI-generated and says what is logged. A human-review route for Quebec end users where an AI feature is shown: scaffold says it applies; confirm with legal. | Assumption; TBD |
 | Breach | Query-log or tenant-key exposure follows the incident-standards Law 25 breach path in parallel with the operational fix; the client (controller) is brought in at once. | Standard |
-| VIA Rail agreement | Agreement to use their content and search logs, including the eval set, is a Phase 0 deliverable. Retention and residency terms in it override this document where stricter. | Standard (plan) |
+| VIA Rail agreement | The plan's Phase 0 item (agreement to use their content and search logs). For development a local instance of the site provided by the project owner replaces it (decided 2026-12-03). The agreement stays needed for logs, and for any production use. Its retention and residency terms override this document where stricter. | Standard (plan); interim replacement |
 | ISO 27001 | Does not satisfy Law 25. This table is not an ISO artefact on its own. | Standard |
 
 ## 8. Query-log retention
@@ -173,7 +178,7 @@ Two different things get called "logs" and have different retention. Mixing them
 | Operational application logs (Loki) | Request IDs, tenant ID, status, durations, token counts, `prompt_version`. No query text. | At least 12 months (ISO 27001 operational-log minimum; logging without a retention policy is an A.8.15 finding). Loki's actual retention is not documented: confirm it with the platform team. | Standard (minimum); Assumption (current Loki retention) |
 | Query log (separate store, redacted text) | Redacted query text, tenant, locale, result count, timestamp. No visitor identifier. | 90 days. | Proposal; TBD (Privacy Officer, VIA Rail agreement) |
 | Aggregates | Top queries, no-result queries, answer feedback, cost per site (Phase 4 dashboard). No visitor identifier. | 13 months (covers year-over-year comparison). | Proposal |
-| Raw VIA Rail log export (eval collection) | Search terms and locale only, held in an access-restricted location on Tink hosting, never committed. | Destroyed once the eval set is signed off, date recorded (`eval/README.md`). Any longer period needs the Privacy Officer and the VIA Rail agreement: `TBD`. | Proposal; TBD |
+| Raw VIA Rail log export (eval collection; only if logs become available, none for now) | Search terms and locale only, held in an access-restricted location on Tink hosting, never committed. | Destroyed once the eval set is signed off, date recorded (`eval/README.md`). Any longer period needs the Privacy Officer and the VIA Rail agreement: `TBD`. | Proposal; TBD |
 | Eval-set copies | Only after PII review, committed to the repo, kept as long as the set is used. | Life of the set | Standard (review) |
 | Cache entries | Keyed on a hash of the redacted query. | Short TTL (30 s to 2 min for search, longer for answers is a decision) | Standard (search TTL); Proposal |
 
@@ -216,13 +221,13 @@ Plan: alert at 2x normal burn over 1 hour.
 
 ## 11. Open points
 
-1. Name the `admin` role holders: `TBD`, `TBD` (and a recommended third). Owner: tech lead.
-2. Cost per answer target and the dollar rate per token: needs the LLM ADR (hardware, throughput) and the team's Phase 0 targets.
-3. LLM hosting location, auth, context window, streaming support: Phase 0 LLM ADR. Residency (section 7) is blocked until it answers.
+1. Name a second `admin` (and a recommended third). Until then the one-admin deviation stands (section 2). Owner: tech lead and project owner.
+2. Cost per answer target: the team's Phase 0 targets, measured on Claude now. The in-house rate per token needs that LLM's hardware and throughput.
+3. In-house LLM hosting location, auth, context window, streaming support: ADR-0004 TBD table. Production residency (section 7) needs this answer, or the privacy sign-off for Claude.
 4. Privacy Officer, PIA owner and template, sub-processor list, cross-border register: not documented at Tink. Needed before real traffic.
 5. Query-log retention (90 days) and the separate store: confirm with the Privacy Officer and in the VIA Rail agreement.
 6. VIA Rail identifier formats (booking or reservation numbers) for the redaction patterns.
 7. Whether the widget needs an AI disclosure and a human-review route for Quebec end users: legal confirmation.
 8. Where alert rules live, and Loki and Prometheus retention: ask the platform team (not documented in the observability standards).
-9. Approved-AI-provider policy: not documented in Tink's standards. This draft assumes no external provider at all.
+9. Approved-AI-provider policy: not documented in Tink's standards. This draft records Claude through the Anthropic API as an interim, dev and QA only exception (decided 2026-12-03). Production use of an external provider needs the privacy sign-off.
 10. No separate "Tink AI standards" document was found among the skills available to the author. The AI-specific rules used are the plan's own commitments, the AI security gate design, and the general security, privacy and observability standards. If a dedicated AI standard exists elsewhere, reconcile this table with it.

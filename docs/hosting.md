@@ -15,6 +15,8 @@ Companion document: `docs/governance.md` (limits, fallback, retention, approvals
 
 Sizing figures are back-of-envelope planning figures, not measurements. They are to be replaced by benchmarks on the eval corpus in Phase 1 (section 4).
 
+The hosted-environment sections (2 to 11) describe the target. Section 12 describes how the core runs locally in Phase 1, where several components are replaced by lighter stand-ins.
+
 ## 1. Summary of decisions asked for
 
 1. Rocky Linux 9 VMs per platform standards, one stack per environment, INT and QA in KO, PP and PROD in IDS.
@@ -97,7 +99,7 @@ PROD is 11 VMs plus the LLM. INT and QA could co-locate the API and worker units
 
 ### 4.4 Embedding and reranker inference: GPU or CPU
 
-Models: bge-m3 (embeddings, 1,024 dimensions) and bge-reranker-v2-m3 (cross-encoder reranker), the defaults and example in ADR-0002. Both are confirmed on the Phase 0 eval set, and the reranker ships only if its gain justifies its latency; the sizing here is the worst case where both ship. Both are XLM-RoBERTa-large class models of about 570 million parameters, so each is about 2.3 GB in float32 and about 1.2 GB in float16. Both fit in 16 GB of VRAM with room for batches.
+Models: bge-m3 (embeddings, 1,024 dimensions) and bge-reranker-v2-m3 (cross-encoder reranker), the defaults and example in ADR-0002. These are the targets: model downloads are not approved yet, so development uses stand-ins (section 12) and this sizing applies once the project owner approves the download. Both are confirmed on the Phase 0 eval set, and the reranker ships only if its gain justifies its latency; the sizing here is the worst case where both ship. Both are XLM-RoBERTa-large class models of about 570 million parameters, so each is about 2.3 GB in float32 and about 1.2 GB in float16. Both fit in 16 GB of VRAM with room for batches.
 
 Back-of-envelope arithmetic. A forward pass costs about 2 times the non-embedding parameters (about 0.3 billion) times the tokens. A CPU VM of 16 vCPU delivers perhaps 0.2 to 0.5 TFLOPS in practice; a data-centre inference GPU (T4, L4, A10 class) delivers tens of TFLOPS in float16. These figures are assumptions to check by benchmark.
 
@@ -120,9 +122,11 @@ Conclusions (proposal):
 - Serving: the inference unit is a separate service (own systemd unit, own host class), called by the API and workers over the private network with authentication and per-call timeouts. A purpose-built embedding server or a small FastAPI service around the models are both candidates: decide in the core ADR.
 - Weights: model files are versioned artifacts in Artifactory with a recorded SHA-256, deployed from there. Hosts never download models from the public internet at runtime. The model version is recorded per chunk (plan) and in the logs.
 
-## 5. LLM hosting: `TBD`
+## 5. LLM hosting: `TBD` (in-house provider)
 
-The plan's in-house LLM is "not known yet" (Decisions). Nothing here may be sized until the Phase 0 LLM ADR answers the following. The ADR owner should supply them, DevOps will then size and place the host.
+Interim (Decided by the project owner, 2026-12-03.): the LLM is Claude through the Anthropic API (ADR-0004), an external service, so there is no LLM host to size and nothing to place in KO or IDS. The core needs outbound HTTPS from the API and worker VMs to Anthropic's API, through whatever egress proxy and allow-list the platform team requires (open point for the platform team), and the API key from Vault (section 9.1). Queries and excerpts leave Quebec: acceptable for local development and QA on public content, production use needs the privacy sign-off (governance section 7).
+
+The plan's in-house LLM is "not known yet" and not accessible yet (Decisions). Nothing here may be sized for it until the LLM ADR answers the following. The ADR owner should supply them, DevOps will then size and place the host.
 
 | Question | Why hosting needs it |
 | --- | --- |
@@ -276,7 +280,7 @@ Standard: credentials never in Git. Git, Hiera and pipeline YAML hold Vault path
 
 ### 9.1 Host and service credentials
 
-Elasticsearch users, Redis password, tenant-store credentials, LLM and inference tokens, signing salts. Vault path in Hiera, value reaches the unit through `EnvironmentFile=` (root-owned, mode `0600`, under `/etc/sysconfig/`). The delivery mechanism has two known traps in Tink's Puppet: a `SECRET_`-prefixed environment value lands in the node's cached catalog, and a `credentials_file` seed is filled by hand once and nothing orders it before the unit on a fresh host. Proposal: fill the environment file through the pipeline's `%VAULT:field%` substitution at deploy, so the value is never in a catalog; confirm with the platform team which mechanism they want. Rotation is: edit Vault, redeploy, and restart the unit (files are read once at boot).
+Elasticsearch users, Redis password, tenant-store credentials, the initial `admin` password (QA, PP and PROD refuse to start while it is the default or unset, governance section 2), the Anthropic API key and any in-house LLM and inference tokens, signing salts. Vault path in Hiera, value reaches the unit through `EnvironmentFile=` (root-owned, mode `0600`, under `/etc/sysconfig/`). The delivery mechanism has two known traps in Tink's Puppet: a `SECRET_`-prefixed environment value lands in the node's cached catalog, and a `credentials_file` seed is filled by hand once and nothing orders it before the unit on a fresh host. Proposal: fill the environment file through the pipeline's `%VAULT:field%` substitution at deploy, so the value is never in a catalog; confirm with the platform team which mechanism they want. Rotation is: edit Vault, redeploy, and restart the unit (files are read once at boot).
 
 ### 9.2 Site API keys (per tenant)
 
@@ -324,7 +328,7 @@ Open points (need an owner):
 3. Traces: no backend is deployed; the plan's trace commitment needs a platform decision or a rewording (8.4).
 4. DR: not in the plan. Does the service need a DR stack in KO? Business decision.
 5. PP size and PROD client GO: PP is the client's UAT. For a shared core, who signs PP and gives the PROD GO (the product owner, each affected client)?
-6. Redis and the tenant store are not in the plan: confirm them in the core ADR or choose alternatives (Elasticsearch system index, no shared store).
+6. Redis and the tenant store are not in the plan: confirm them in the core ADR or choose alternatives (Elasticsearch system index, no shared store). Locally they are replaced by in-memory counters and SQLite (section 12); MariaDB and Redis stay the hosted proposal.
 7. A Python version and the pipeline's Python build and deploy shape (7.1): Tink has no written standard for either.
 8. Snapshot repository (NFS or object storage), off-host copy tooling, and retention (section 10).
 9. Alloy pipeline for a FastAPI service (8.3), and where alert rules live (8.5).
@@ -336,3 +340,27 @@ Open points (need an owner):
 Assumptions that could not be confirmed from the standards (all marked above): the `tink` client token and tier tokens for host names; custom VM sizes beyond the presets; user `apache` for the Python service; Redis and MariaDB as supporting stores; traffic and corpus numbers in 4.1 and the GPU/CPU throughput figures in 4.4 (arithmetic from model size and typical hardware, not benchmarks); `flushpackets` and the Apache directives for streaming; Loki and Prometheus retention; the existing NetScaler profile behaviour on event streams.
 
 No Tink standard was found for sizing AI inference, for LLM hosting, or for a Python runtime version: these are gaps in the standards, reported as such rather than invented.
+
+## 12. Local development (Phase 1)
+
+Decided by the project owner, 2026-12-03. Phase 1 is developed locally, with only the search engine in a container. Nothing here is a hosted-environment design; sections 2 to 11 remain the target.
+
+| Concern | Local development | Hosted environments (INT, QA, PP, PROD) |
+| --- | --- | --- |
+| Elasticsearch | Docker, official image (the only container) | Section 4.3 |
+| Core service | Local Python virtualenv, no container | Section 4.2 |
+| Tenants and API keys | SQLite file | MariaDB, through the same DB layer |
+| Rate-limit counters | In memory, single process | Redis, behind an interface |
+| LLM | Claude through the Anthropic API (ADR-0004): official `anthropic` SDK, default model `claude-opus-5-5`, configurable per site, streaming, `output_config.effort` `low`. API key from the local environment, never committed. | Same provider, key from Vault; in-house LLM later through the same interface |
+| Embedder | Stand-in: deterministic feature-hashing of word and character n-grams into 1,024 dimensions, no download | bge-m3, once the owner approves the download (ADR-0002) |
+| Reranker | No-op or lexical stand-in | bge-reranker-v2-m3, same condition |
+| Admin account | Seeded `admin` / `admin` | Set at bootstrap from a secret; start-up is refused while it is the default or unset (QA, PP, PROD) |
+| Eval content | Local instance of the VIA Rail site, provided by the project owner (`eval/README.md`) | Per environment |
+
+Rules for the local stack:
+
+- The DB layer and the rate limiter sit behind interfaces, so SQLite versus MariaDB and in-memory versus Redis are configuration. A single process shares one in-memory counter, so the local limiter does not test multi-node behaviour: that is asserted in a hosted environment.
+- The local `admin` / `admin` seed is only created when the environment is `local`. A test checks that QA, PP and PROD configuration with a default or empty admin password fails to start.
+- Eval results with the stand-in embedder and reranker, and with content-derived queries, are not representative. Relevance and latency targets are not asserted locally (section 7.2).
+- Queries are redacted for PII before they reach the Anthropic API, also in development (governance section 6). Use public content only.
+- Elasticsearch runs single node, security settings as in the official image defaults for local use. It is bound to localhost and not reused for any other environment.
