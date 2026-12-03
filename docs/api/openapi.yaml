@@ -263,8 +263,10 @@ paths:
         `generation`, more than 500 documents, malformed JSON) is refused as a
         whole with 400 or 422 and nothing is written.
 
-        **Proposal:** a request body over 16 MiB is refused with 413. A
-        document `body` is limited to 200 000 characters.
+        **Proposal:** a request body over 16 MiB is refused with 413 (this
+        limit applies to `PUT /v1/documents/{id}` and this endpoint; every
+        other endpoint refuses bodies over 64 KiB with 413). A document `body`
+        is limited to 200 000 characters.
 
         A batch sent for a generation that was already completed is refused
         with 409.
