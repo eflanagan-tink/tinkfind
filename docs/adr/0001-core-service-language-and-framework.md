@@ -18,10 +18,10 @@ Requirements that drive the choice:
 
 ## Decision
 
-We will build the core in **Python 3.12+ with FastAPI** (async, Pydantic models, OpenAPI generated from code and checked against the committed contract).
+We will build the core in **Python with FastAPI** (3.12 or later proposed; the exact minor version follows the AppStream module available on Rocky 9, see `docs/hosting.md`) (async, Pydantic models, OpenAPI generated from code and checked against the committed contract).
 
 - Async endpoints; `/v1/answer` streams with `StreamingResponse` (SSE).
-- Model inference (embedder, reranker) runs in-process behind interfaces, or as separate model servers if throughput requires it. Decided in Phase 1 from measurements.
+- Model inference (embedder, reranker) runs in-process behind interfaces, or as separate model servers if throughput requires it. Decided in Phase 1 from measurements. `docs/hosting.md` sizes a separate inference tier (own unit and host class, GPU in PP and PROD) as a proposal, so a GPU can be provided where the models need it; confirm or change it with the Phase 1 measurements.
 - Dependencies pinned and scanned per Tink Python and security standards. Python stays inside its upstream support window.
 
 ## Consequences

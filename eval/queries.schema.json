@@ -45,7 +45,7 @@
             "type": "string",
             "description": "Document id {entity_id}:{locale} once ids exist, or an absolute https URL before that.",
             "oneOf": [
-              { "pattern": "^[A-Za-z0-9_-]+:(fr|en)$" },
+              { "pattern": "^[A-Za-z0-9._~-]{1,128}:(fr|en)$" },
               { "pattern": "^https://[^\\s]+$" }
             ]
           },

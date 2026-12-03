@@ -56,9 +56,9 @@ Prerequisite: the VIA Rail agreement to use their search logs (Phase 0 deliverab
    - [ ] health or accessibility details tied to a person, free-text complaints that identify someone
    - [ ] any long number or alphanumeric token (default to dropping it)
    - [ ] pasted URLs with query strings or tokens
-5. **Sign-off**: the reviewer records `reviewed_by`; a second person, who is not the reviewer, records `signed_off_by`. The sign-off owner is the privacy lead named for the project (to be named in Phase 0; open point). A VIA Rail contact confirms the final set. No row is committed without both names and a date.
+5. **Sign-off**: the reviewer records `reviewed_by`; a second person, who is not the reviewer, records `signed_off_by`. The sign-off owner is the privacy lead named for the project (the Privacy Officer role in `docs/governance.md`; to be named in Phase 0; open point). A VIA Rail contact confirms the final set. No row is committed without both names and a date.
 6. **Select** 50+ queries to cover navigational and informational intent, policy questions, FR and EN in balance, typos, very short and very long queries, and queries the site cannot answer.
-7. **Destroy** the raw export according to the retention policy once the set is signed off, and record the date.
+7. **Destroy** the raw export once the set is signed off, and record the date. This is the proposal in `docs/governance.md` section 8; the Privacy Officer and the VIA Rail agreement can set a different period.
 
 If a PII value is found in a committed row afterwards, treat it as a privacy incident: remove the row, rewrite history as needed, and follow the incident standards.
 

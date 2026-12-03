@@ -11,10 +11,10 @@ Related plan items: Phase 2 proxy routes, the "Proxy buffers streamed answers" r
 
 ## Decision
 
-1. **The widget calls the plugin's proxy routes (search and answer), never the core.** The one exception is a plugin-less site (sitemap crawler demo), which uses a **search-only public key restricted to the site's domains**. That key cannot write, delete or reindex.
+1. **The widget calls the plugin's proxy routes (search and answer), never the core.** The one exception is a plugin-less site (sitemap crawler demo), which uses a **search-only public key restricted to the site's domains**. That key is accepted only on `POST /v1/search` and `POST /v1/answer`; it cannot write, delete or reindex.
 2. **The proxy adds the secret API key server-side.** The key is stored outside config exports (Vault or environment, per security standards) and is never returned to the browser or echoed in errors.
 3. **Streamed answers pass through unbuffered.** Every layer for the proxy routes is configured as in the table below, and the Phase 2 exit tests it end to end.
-4. **The proxy forwards the end-user IP** in `X-Forwarded-For`, built by the proxy from the real client address (from the platform's trusted header, never copied from the incoming request). The core trusts this header **only on requests carrying a site secret key**; for public-key (direct) calls it uses the socket address.
+4. **The proxy forwards the end-user IP** in a dedicated `X-End-User-IP` header, not in `X-Forwarded-For`: NetScaler and Varnish already append to `X-Forwarded-For` on the client site, and a dedicated header keeps the visitor's address from mixing with those hops. The proxy determines the real client address on the CMS side, from the platform's trusted `X-Forwarded-For` handling with a configured hop count, and sets `X-End-User-IP` itself (it never passes through an `X-End-User-IP` sent by the browser). The core honours `X-End-User-IP` **only on requests carrying a site secret key**; for public-key (direct) calls it ignores the header and uses the socket address.
 
 ### Unbuffered streaming settings
 
@@ -36,7 +36,7 @@ Rate limits per site and per visitor are enforced in the core; the proxy may add
 
 - Easier: the secret key never leaves the server; the browser only sees same-origin routes (no CORS); the core can trust the key to identify the site.
 - Harder: every CMS adapter must implement a streaming proxy correctly. Misconfiguration shows up as answers appearing all at once, not as an error, so each adapter and PP need a streaming test.
-- Risk: spoofed `X-Forwarded-For`. Mitigated by the trust rule above.
+- Risk: spoofed end-user IP (a visitor sending its own `X-End-User-IP` or a forged `X-Forwarded-For` to the CMS). Mitigated by the trust rule above: the proxy sets the header from its own hop-counted determination, and the core honours it only with a secret key. A wrong hop count mis-attributes visitors, so it is verified at PP.
 - Risk: open streams hold PHP-FPM workers; capacity-plan per site.
 - Public-key sites have weaker protection (a domain restriction is not authentication). Keep them search-only, tightly rate limited, and for demos.
 

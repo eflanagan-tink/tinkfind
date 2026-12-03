@@ -23,7 +23,7 @@ Scope of the LLM: two jobs only, organising the search results and summarising t
 | 2 | Approvals | Every change to a prompt or to a production setting is signed: who, date, prompt or config version. Recorded with the change. An admin never approves their own change. See section 2. | Standard | `admin` role |
 | 3 | Cost SLO per request | Token budget per answer and a cost-per-answer target, see section 3. Dollar target: `TBD`. | Proposal (token caps); TBD (dollar value) | Tech lead and product owner |
 | 4 | Rate limits per tenant | Search 300 req/min, answer 60 req/min, plus a daily token budget per tenant. See section 4. | Proposal | `admin` role |
-| 5 | Rate limits per visitor | Search 30 req/min, answer 6 req/min, 100 answers/day, keyed on the forwarded end-user IP. See section 4. | Proposal | `admin` role |
+| 5 | Rate limits per visitor | Search 30 req/min, answer 6 req/min, 100 answers/day, keyed on the end-user IP forwarded in `X-End-User-IP`. See section 4. | Proposal | `admin` role |
 | 6 | Fallback behaviour | Plain ranked results (degraded mode) when the LLM is down, slow or over budget; staged degradation for the other dependencies. See section 5. | Standard (degraded mode); Proposal (triggers and thresholds) | Core service owner |
 | 7 | PII redaction, prompts | Redact the visitor's query before it enters a prompt, a cache key, or any log. Fail closed. See section 6. | Standard (rule); Proposal (mechanism) | Core service owner |
 | 8 | PII redaction, logs | No PII in logs, metric labels or trace attributes. Log IDs, hashes and counts. Redact at the logger. | Standard | Core service owner |
@@ -76,11 +76,11 @@ Cost is tokens times a unit rate. With a self-hosted LLM the rate is the amortis
 
 | Item | Value | Status |
 | --- | --- | --- |
-| Max input tokens per answer (prompt, instructions, retrieved chunks) | 6,000 (about 8 chunks of about 600 tokens, plus instructions) | Proposal |
+| Max input tokens per answer (prompt, instructions, retrieved chunks) | 6,000 (8 chunks of about 256 tokens, the planning chunk size in hosting.md section 4.4, is about 2,000 tokens, which leaves room for instructions and longer chunks; revisit when chunk size and the LLM context window are known) | Proposal |
 | Max output tokens per answer | 500 | Proposal |
 | Chunks sent to the LLM | Top 8 after rerank | Proposal |
 | Hard enforcement | The core truncates or refuses at the cap. It never trusts the LLM to stop. | Proposal |
-| Cost per answer (target and ceiling) | `TBD` in the Phase 0 targets ("cost per answer, numbers set by the team") | TBD |
+| Cost per answer (target and ceiling) | `TBD` in the Phase 0 targets ("cost per answer, numbers set by the team"). `targets.md` proposes a ceiling of 2x the median measured in the LLM ADR. | TBD |
 | Cost per search-only request | Tracked separately (CPU and GPU time for embedding and rerank, no LLM tokens) | Proposal |
 | Measurement | `cost_per_request = tokens_in x rate_in + tokens_out x rate_out`, computed from the token counters. Rates are config (approved, section 2). | Proposal |
 | Levers | Cache frequent queries (key includes locale, index generation and prompt version, short TTL, invalidated on every write to the site), right-size the model, tighten caps. | Proposal |
@@ -96,15 +96,15 @@ All limits return `429` as an RFC 9457 Problem Details body with `Retry-After`. 
 | Per tenant (site API key) | `POST /v1/search` | 300 requests/min | Proposal |
 | Per tenant | `POST /v1/answer` | 60 requests/min | Proposal |
 | Per tenant | LLM tokens | Daily budget `TBD` per site, derived from the cost target and the project's running-cost line | TBD |
-| Per tenant | Ingestion (`documents:bulk`) | Separate limit on batch size and rate so a full reindex cannot starve queries: 10 batches/min, 200 documents per batch | Proposal |
+| Per tenant | Ingestion (`documents:bulk`) | Separate limit on batch size and rate so a full reindex cannot starve queries: 10 batches/min, 500 documents per batch (the openapi.yaml batch limit; a body over 16 MiB is refused with 413) | Proposal |
 | Per visitor | `POST /v1/search` | 30 requests/min | Proposal |
 | Per visitor | `POST /v1/answer` | 6 requests/min and 100/day | Proposal |
 | Per visitor, plugin-less sites (public key) | both | Same as above, plus the key is valid only for the site's domains (plan: Tenancy) | Standard (domain limit); Proposal (numbers) |
 
 Visitor identity:
 
-- The visitor is the end-user IP forwarded by the plugin proxy (plan ADR: "end-user IP forwarded for per-visitor rate limits"). The core accepts the forwarded value only from a request authenticated with a valid tenant secret key, never from a public-key request.
-- Behind Apache the real client is one hop left of the rightmost `X-Forwarded-For` entry, because the proxy appends its own peer. The core counts hops from the right with a configured hop count (platform-standards).
+- The visitor is the end-user IP forwarded by the plugin proxy in the dedicated `X-End-User-IP` header (ADR-0003, openapi.yaml; the plan: "end-user IP forwarded for per-visitor rate limits"). The core honours the header only on a request authenticated with a valid tenant secret key. On a public-key request it ignores the header and uses the socket address.
+- Hop counting happens on the proxy side, not in the core. The plugin proxy works out the real client on the CMS side from the platform's trusted `X-Forwarded-For` handling (NetScaler and Varnish append to it, so the client is not simply the leftmost or rightmost entry), using a configured hop count per client stack (platform-standards), and sets `X-End-User-IP`. It never relays an `X-End-User-IP` sent by the browser. The hop count is verified at PP per client stack.
 - The IP is personal information. The limiter stores a salted hash with a daily-rotating salt, never the raw IP, and the key expires with the window. The hash is not written to logs or metric labels.
 - Over-limit visitors get the degraded path where possible: a visitor over the answer limit still gets plain search results (the search limit is separate), with the reason in the response.
 
@@ -114,8 +114,8 @@ Plan principles: keyword-search fallback when the LLM is unavailable; degraded m
 
 | Failure | Behaviour | Response signal | Status |
 | --- | --- | --- | --- |
-| LLM down (connection error, 5xx, breaker open) | Return ranked results from hybrid retrieval and rerank, no summary and no grouping | `degraded: true`, `degraded_reason: llm_unavailable` (SSE event and JSON field) | Standard (behaviour); Proposal (signal names) |
-| LLM slow | Time to first token over 3 s, or total over 20 s: stop waiting and send the ranked results. Timeouts documented per call, below the user-facing deadline. | `llm_timeout` | Proposal (values) |
+| LLM down (connection error, 5xx, breaker open) | Return ranked results from hybrid retrieval and rerank, no summary and no grouping | `degraded: true` on the `results` and `done` events, `reason: llm_unavailable` on `done` (openapi.yaml); `degraded_reason` is the metric label | Standard (behaviour); Proposal (signal names) |
+| LLM slow | Time to first token over 5 s, or total over 20 s: stop waiting and send the ranked results. Timeouts documented per call, below the user-facing deadline, and above the p95 targets in `targets.md` (proposals: 3 s first token, 12 s complete), otherwise more than 5 percent of answers would degrade by design. | `llm_timeout` | Proposal (values; revisit after the LLM ADR measures latency) |
 | Over budget (tenant or visitor token cap, daily budget) | Ranked results only | `budget_exceeded` | Standard (behaviour); Proposal (reason) |
 | Circuit breaker | Opens after 5 failures in 30 s, half-open probe every 15 s, one breaker metric per dependency. Retries only on idempotent calls, with backoff and jitter, bounded. | `llm_unavailable` | Proposal |
 | LLM output fails validation (no citations, citation to a URL not in the site's index, malformed markdown) | Discard the generated text, return ranked results. Never show unvalidated model output. | `output_rejected` | Proposal (follows plan: links only to indexed URLs, LLM05) |
@@ -124,6 +124,8 @@ Plan principles: keyword-search fallback when the LLM is unavailable; degraded m
 | Elasticsearch down | `503` Problem Details, widget shows a plain message. No LLM-only answer, ever. | none | Standard (grounded only) |
 | Answers disabled for a site | Same as LLM down, by flag (plan risk table: answers behind a flag) | `answers_disabled` | Standard |
 | Redaction step fails | Drop query text from logs (hash only) and serve ranked results, no LLM call | `redaction_error` | Proposal |
+
+Signal names. In `/v1/answer` the signal is the `degraded` flag (on `results` and `done`) plus the `reason` field of the `done` event, as in `openapi.yaml`; the `reason` values `llm_unavailable`, `llm_timeout`, `budget_exceeded`, `output_rejected`, `answers_disabled` and `redaction_error` are in its enum. `rerank_unavailable` and `vector_unavailable` affect `/v1/search` too, which has no degraded field in the v0 contract, so they are metric and log values only for now (whether `/v1/search` should expose them: open point). `degraded_reason` is the metric label carrying the same values (hosting.md section 8.3).
 
 Degraded responses are counted (section 10 and hosting.md observability) and a sustained degraded rate is an alert, so that a silent permanent fallback is noticed.
 
@@ -171,6 +173,7 @@ Two different things get called "logs" and have different retention. Mixing them
 | Operational application logs (Loki) | Request IDs, tenant ID, status, durations, token counts, `prompt_version`. No query text. | At least 12 months (ISO 27001 operational-log minimum; logging without a retention policy is an A.8.15 finding). Loki's actual retention is not documented: confirm it with the platform team. | Standard (minimum); Assumption (current Loki retention) |
 | Query log (separate store, redacted text) | Redacted query text, tenant, locale, result count, timestamp. No visitor identifier. | 90 days. | Proposal; TBD (Privacy Officer, VIA Rail agreement) |
 | Aggregates | Top queries, no-result queries, answer feedback, cost per site (Phase 4 dashboard). No visitor identifier. | 13 months (covers year-over-year comparison). | Proposal |
+| Raw VIA Rail log export (eval collection) | Search terms and locale only, held in an access-restricted location on Tink hosting, never committed. | Destroyed once the eval set is signed off, date recorded (`eval/README.md`). Any longer period needs the Privacy Officer and the VIA Rail agreement: `TBD`. | Proposal; TBD |
 | Eval-set copies | Only after PII review, committed to the repo, kept as long as the set is used. | Life of the set | Standard (review) |
 | Cache entries | Keyed on a hash of the redacted query. | Short TTL (30 s to 2 min for search, longer for answers is a decision) | Standard (search TTL); Proposal |
 

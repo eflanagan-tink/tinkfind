@@ -14,7 +14,7 @@ The plan fixes the LLM's role but not how the in-house LLM is exposed: **its end
 1. The core talks to the LLM only through an **`LLMProvider` interface**: organise-and-summarise (query, chunks, locale) returning a stream of events, `health`, and token and cost accounting. No provider-specific code outside the adapter.
 2. The first adapter targets the in-house LLM once the facts below are known. A second adapter for a **fallback model** must be possible by configuration, with no core changes.
 3. The core enforces the role: prompts are versioned, supply only retrieved chunks, and require citations by chunk id; the core drops any citation or link not in the site's index. Prompt and production-setting changes follow the `admin` approval rule in the plan.
-4. **Degraded mode:** when the LLM is down, slow or over budget, `/v1/answer` returns plain ranked results (as `/v1/search` does) and flags this in the stream. Answers stay behind a feature flag until the acceptance criteria pass.
+4. **Degraded mode:** when the LLM is down, slow or over budget, `/v1/answer` returns plain ranked results (as `/v1/search` does) and flags this in the stream (the `degraded` flag and `reason` on the `results` and `done` events, see `docs/api/openapi.yaml`). Answers stay behind a feature flag until the acceptance criteria pass.
 5. No personal information goes into prompts or logs. Data residency follows the hosting answer below.
 
 ### Facts to find out
@@ -36,7 +36,7 @@ The plan fixes the LLM's role but not how the in-house LLM is exposed: **its end
 
 ### Acceptance criteria (measured on the Phase 0 eval set, per language)
 
-Targets are set by the team in Phase 0.
+Targets are set by the team in Phase 0 (`docs/targets.md` holds the proposals: 3 s first token and 12 s complete answer at p95, cost ceiling of 2x the median measured here, citation accuracy 0.95).
 
 | Criterion | FR | EN |
 | --- | --- | --- |

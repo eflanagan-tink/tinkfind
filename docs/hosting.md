@@ -64,9 +64,9 @@ All of these are assumptions, because the plan has no traffic or corpus figures 
 | Input | Planning value | Why |
 | --- | --- | --- |
 | Corpus per large site (VIA Rail) | up to 50,000 pages, FR and EN, about 8 chunks per page, so about 400,000 chunks | Order of magnitude for a national transport site |
-| Vector size | 1,024 dimensions (bge-m3 dense output) | Model property |
-| Search load, one large site | 20 req/s peak | Assumption |
-| Answer load, one large site | 3 req/s peak, a stream of about 10 s each, so about 30 concurrent streams | Assumption. Governance caps (6 answers/min per visitor) bound abuse. |
+| Vector size | 1,024 dimensions (bge-m3 dense output; multilingual-e5-large, the ADR-0002 comparison candidate, is also 1,024) | Model property |
+| Search load, one large site | 5 req/s peak (the governance per-tenant cap of 300 req/min) | Proposal, aligned with governance.md section 4. If VIA Rail's real peak is higher, raise the cap and this figure together. |
+| Answer load, one large site | 1 req/s peak (the governance per-tenant cap of 60 req/min), a stream of about 10 s each, so about 10 concurrent streams | Proposal, aligned with governance.md section 4 (6 answers/min per visitor bounds abuse). Calibrate on real traffic in Phase 1. |
 | Tenants in the first year | up to 10 sites | Assumption |
 
 ### 4.2 Component table
@@ -75,7 +75,7 @@ CPU/RAM/disk are per node. Sizing presets in the provisioning UI are Web 4 CPU /
 
 | Component | Node size | INT | QA | PP | PROD | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| API (FastAPI) | 4 vCPU / 8 GB / 50 GB (Web preset) | 1 | 1 | 1 | 2 (silo 1, silo 2) | I/O bound: calls Elasticsearch, inference and the LLM, holds SSE streams open. No model weights loaded in API workers. Fusion (RRF) runs here. |
+| API (FastAPI) | 4 vCPU / 8 GB / 50 GB (Web preset) | 1 | 1 | 1 | 2 (silo 1, silo 2) | I/O bound: calls Elasticsearch, inference and the LLM, holds SSE streams open. No model weights loaded in API workers (a proposal: ADR-0001 leaves in-process versus separate model servers to Phase 1 measurements). Fusion (RRF) runs here. |
 | Workers (ingest, crawler, reindex) | 4 vCPU / 8 GB / 50 GB | 1 | 1 | 1 | 2 | Clean, chunk, call inference, bulk to Elasticsearch. Throughput is bounded by inference (4.4). |
 | Elasticsearch | 4 vCPU / 16 GB / 100 GB SSD | 1 (8 GB RAM is enough) | 1 (8 GB) | 1 | 3 | Above the 8 GB preset in PP and PROD. See 4.3. |
 | Embedding and rerank inference | GPU: 8 vCPU / 32 GB / 100 GB + 1 GPU with 16 GB VRAM or more. CPU-only: 16 vCPU / 32 GB / 100 GB. | 1 CPU | 1 CPU | 1 GPU | 2 GPU | See 4.4. PP must be the same class as PROD, because latency is asserted at PP. |
@@ -97,7 +97,7 @@ PROD is 11 VMs plus the LLM. INT and QA could co-locate the API and worker units
 
 ### 4.4 Embedding and reranker inference: GPU or CPU
 
-Models: bge-m3 (embeddings, 1,024 dimensions) and bge-reranker-v2-m3 (cross-encoder reranker). Both are XLM-RoBERTa-large class models of about 570 million parameters, so each is about 2.3 GB in float32 and about 1.2 GB in float16. Both fit in 16 GB of VRAM with room for batches.
+Models: bge-m3 (embeddings, 1,024 dimensions) and bge-reranker-v2-m3 (cross-encoder reranker), the defaults and example in ADR-0002. Both are confirmed on the Phase 0 eval set, and the reranker ships only if its gain justifies its latency; the sizing here is the worst case where both ship. Both are XLM-RoBERTa-large class models of about 570 million parameters, so each is about 2.3 GB in float32 and about 1.2 GB in float16. Both fit in 16 GB of VRAM with room for batches.
 
 Back-of-envelope arithmetic. A forward pass costs about 2 times the non-embedding parameters (about 0.3 billion) times the tokens. A CPU VM of 16 vCPU delivers perhaps 0.2 to 0.5 TFLOPS in practice; a data-centre inference GPU (T4, L4, A10 class) delivers tens of TFLOPS in float16. These figures are assumptions to check by benchmark.
 
@@ -134,7 +134,7 @@ The plan's in-house LLM is "not known yet" (Decisions). Nothing here may be size
 | Which environments get a model | See below |
 | Who operates it and under what SLA | On-call and dependency-failure paths |
 
-Sizing input for later: required output throughput is roughly the answer rate times output tokens. The planning figure of 3 answers/s at 500 output tokens is 1,500 tokens/s at peak, a heavy load for one GPU. That is the reason for the caching, the caps and the per-site limits in governance.md, and it is the first number to challenge in the ADR.
+Sizing input for later: required output throughput is roughly the answer rate times output tokens. The planning figure of 1 answer/s (the per-tenant cap in governance.md) at 500 output tokens is 500 tokens/s at peak for one large site, and ten tenants at their caps would be several times that, a heavy load for one GPU. That is the reason for the caching, the caps and the per-site limits in governance.md, and it is the first number to challenge in the ADR.
 
 Environments (proposal): one shared non-production LLM endpoint for INT and QA, with a separate tenant for eval traffic, and a production-class endpoint for PP and PROD. PP exercises the same model and settings as PROD so the cost and latency gates mean something. If PP and PROD share one LLM endpoint, a PP eval run can starve live answers: schedule heavy evals off-peak or rate-limit them. `TBD`.
 
@@ -172,7 +172,7 @@ The core is not placed behind Varnish: its responses are not cacheable and it is
 - On every client web stack that runs Varnish, the proxy route prefix gets a `pass` rule and streaming is not buffered; the same routes are excluded from the CMS page cache. The route prefix is `TBD` (OpenAPI/ADR). Example intent: requests whose path starts with the proxy prefix `return (pass)`, with no gzip on the stream.
 - Managed in Puppet through Hiera data per client and environment, committed to every branch the host's Puppet environment reads (a change one env reads still goes to every branch). Noted in the Puppet traps: the Varnish drop-in is Puppet-managed, and a hand-edited VCL does not survive a rebuild.
 - Tested in PP, not assumed: a buffered answer is the plan's named risk. The PP gate in section 7 includes a streaming check through the real client stack (PHP-FPM, Apache, Varnish, NetScaler).
-- Per-visitor rate limits need the end-user IP: the client-site proxy forwards it, and the core counts hops from the right of `X-Forwarded-For` (governance.md section 4).
+- Per-visitor rate limits need the end-user IP: the client-site proxy works out the real client address on the CMS side (trusted `X-Forwarded-For` handling with a configured hop count, since NetScaler and Varnish both append to it) and forwards it to the core in a dedicated `X-End-User-IP` header, which the core honours only with a secret site key (ADR-0003, governance.md section 4). The hop count is a per-client-stack setting, checked at PP.
 
 ## 7. CI/CD: Jenkins, build once, INT to QA to PP to PROD
 
@@ -209,6 +209,7 @@ The eval suite is the Phase 0 query set (50+ real FR and EN queries) measuring r
 
 Notes:
 
+- The plan's Phase 1 exit criteria say p95 latency and cost per answer are within the Phase 0 targets alongside "demo site live in QA". This plan asserts latency and cost at PP, because QA inference is CPU-only. Either the Phase 1 exit is read as "at PP-class hardware" or QA gets GPU inference: open point 12 (section 11).
 - INT and QA share one non-production LLM endpoint (section 5), so the answer part of the eval at INT and QA depends on it being reachable. A failed LLM call in the eval is a gate failure, not a skip.
 - Data: PROD's index is built by indexing the site's content through the API, by plugin or crawler. A snapshot or index from a lower environment is never restored into PROD. A snapshot of PROD's own index restored into PROD during a recovery, under an incident record, is the only restore into PROD.
 - The client GO for PROD: which client gives it for a shared core is an open point (section 11). Proposal: the product owner for any core change, plus each client whose tenant behaviour changes.
@@ -329,6 +330,8 @@ Open points (need an owner):
 9. Alloy pipeline for a FastAPI service (8.3), and where alert rules live (8.5).
 10. NetScaler: internal VIP for the plugin proxy hop, public CS only for the demo site, no buffering or compression on event streams (6.1).
 11. Key rotation cadence and secret delivery mechanism (section 9).
+12. Where latency and cost targets are asserted: QA (plan, Phase 1 exit) or PP (this plan, section 7.2). Also the measurement point, which `targets.md` leaves open.
+13. Hop count for the real client address on each client stack, set on the plugin proxy side (ADR-0003); and how the core gets the client address for public-key calls through NetScaler and Apache (the socket address, per ADR-0003).
 
 Assumptions that could not be confirmed from the standards (all marked above): the `tink` client token and tier tokens for host names; custom VM sizes beyond the presets; user `apache` for the Python service; Redis and MariaDB as supporting stores; traffic and corpus numbers in 4.1 and the GPU/CPU throughput figures in 4.4 (arithmetic from model size and typical hardware, not benchmarks); `flushpackets` and the Apache directives for streaming; Loki and Prometheus retention; the existing NetScaler profile behaviour on event streams.
 

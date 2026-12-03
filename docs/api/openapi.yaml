@@ -45,10 +45,12 @@ info:
 
     Widget traffic reaches the core through the plugin's proxy, so the core
     sees the proxy's address. The proxy forwards the visitor's address in the
-    `X-End-User-IP` header (**Proposal** for the header name) on every search
+    `X-End-User-IP` header (a dedicated header, not `X-Forwarded-For`, so that
+    the visitor's address does not mix with the hops NetScaler and Varnish
+    append) on every search
     and answer call. The core honours it only on requests authenticated with a
     secret site key. On public-key requests it is ignored and the core uses
-    the connection address as set by its trusted proxy chain. The address is
+    the socket address. The address is
     used only to key rate-limit counters; the core never logs it in clear or
     stores it.
 
@@ -687,8 +689,11 @@ components:
         The end user's IP address, as seen by the plugin proxy. Used only for
         per-visitor rate limiting, and honoured only with a secret site key.
         Without it, all of the site's proxied traffic is limited as a single
-        visitor, so proxies must always send it. **Proposal** for the header
-        name.
+        visitor, so proxies must always send it. A dedicated header, not
+        `X-Forwarded-For`, which NetScaler and Varnish already append to.
+        The proxy determines the real client address on the CMS side (trusted
+        `X-Forwarded-For` handling with a configured hop count) and sets this
+        header itself.
       schema:
         type: string
         examples: ["203.0.113.7", "2001:db8::7"]
@@ -1226,12 +1231,23 @@ components:
           type: boolean
           description: >-
             True when the summary is missing or incomplete because the LLM was
-            unavailable, too slow or over budget. The plain results are still
+            unavailable, too slow or over budget, its output was rejected, or
+            answers are disabled for the site. The plain results are still
             valid.
         reason:
           type: [string, "null"]
-          enum: [llm_unavailable, llm_timeout, budget_exceeded, null]
-          description: Why the answer is degraded; null when it is not.
+          enum:
+            - llm_unavailable
+            - llm_timeout
+            - budget_exceeded
+            - output_rejected
+            - answers_disabled
+            - redaction_error
+            - null
+          description: >-
+            Why the answer is degraded; null when it is not. The values match
+            the degraded reasons in `docs/governance.md` section 5
+            (**Proposal**: the set is to confirm in review).
     Health:
       type: object
       required: [status, version, dependencies]

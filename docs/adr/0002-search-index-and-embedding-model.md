@@ -20,7 +20,7 @@ Licensing constraint: in Elasticsearch, RRF and linear retrievers need an Enterp
 | Not used | ELSER, inference endpoints, retrievers (RRF, linear) |
 | Tenancy | One index per site, always addressed through an alias |
 | Document model | One document per chunk, each tagged with its embedding model version, plus `locale` for filtering |
-| Model change | Re-embed the site into a new index, then switch the alias; keep the old index until verified, then delete it |
+| Model change | Re-embed the site into a new index, then switch the alias; keep the old index until verified, then delete it (hosting.md proposes a window of 14 days so the alias can switch back) |
 | Abstraction | All access goes through the `IndexBackend` interface, so OpenSearch (or Solr 9+, pgvector) is a swap, not a rewrite |
 
 **Embedding model.** A self-hosted open multilingual model.
