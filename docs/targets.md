@@ -2,6 +2,8 @@
 
 Status: **numbers not set.** The delivery plan says the team sets the targets. The `Target` columns stay `TBD (team)` until the team agrees them. The `Suggested starting point` column is a QA **proposal** with reasoning, not a decision. Metric definitions are in `eval/README.md`.
 
+The proposals are also in `docs/targets.json`, which the eval harness gates on (`eval/README.md`, "Targets and the gate"). When the team agrees numbers, change both files together.
+
 Exit criteria that depend on this file: Phase 0 "targets agreed"; Phase 1 "eval set meets the Phase 0 targets; p95 latency and cost per answer within the targets".
 
 ## Caveats on the proposals
