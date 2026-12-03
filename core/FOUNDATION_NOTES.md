@@ -20,9 +20,8 @@ class IndexBackend:      # INDEX_BACKEND
     knn_search(site, vector: Sequence[float], query: RetrievalQuery) -> list[Passage]
     health() -> DependencyStatus
 
-class SourceConnector:   # SOURCE_CONNECTOR
+class SourceConnector:   # built by the crawl command (no registry switch)
     iter_documents(site, *, since: datetime | None = None) -> AsyncIterator[Document]   # sync def returning an async iterator
-    iter_document_ids(site) -> AsyncIterator[str]                        # default derived from iter_documents
     health() -> DependencyStatus
 
 class Embedder:          # EMBEDDER; attrs name, model_version, dimensions
@@ -63,8 +62,8 @@ API nodes agree.
    Comparison is constant-time. There is no throttle on failed admin attempts yet.
 2. **Elasticsearch 9.3.0 with security on** (compose, port 127.0.0.1:9200, ELASTIC_PASSWORD from `.env`): same
    credential path as the real environments, and no unauthenticated local index. TLS off on the HTTP layer.
-3. **Problem types beyond the closed list in openapi.yaml**: `not-implemented` (501, foundation stage),
-   `method-not-allowed` (405) and `conflict` (409, admin API). openapi.yaml's slug list should gain them.
+3. **Problem types beyond the closed list in openapi.yaml**: `method-not-allowed` (405) and `conflict` (409, admin API). (`not-implemented`, 501, existed in the
+   foundation stage and has been removed with the last stub endpoint.) openapi.yaml's slug list should gain them.
 4. **Referer fallback** for the public key when a request has no `Origin` (the spec names `Origin` only; the brief
    named both). A present `Origin` is never overridden by `Referer`.
 5. **CORS** added for the plugin-less widget (the spec is silent): preflight on `/v1/search` and `/v1/answer`, and
@@ -83,7 +82,8 @@ API nodes agree.
 12. **Python:** `requires-python >=3.12`, but only 3.14 is installed here, so 3.12 and 3.13 are untested.
 13. **Not built:** Alembic migrations (tables come from `create_all`, local only, or `cli init-db`), a shared-store
     rate limiter, tracing, the embedder, reranker and Claude provider modules named in the registry (the sitemap connector
-    and the `crawl` command now exist, see README "Crawler").
+    and the `crawl` command now exist, see README "Crawler"; the registry has since dropped the rows of
+    modules that do not exist).
 14. **Commit trailer and subject:** the attribution reminder in this session names Claude Sonnet 5.5, so commits end
     with that trailer, not the Opus 5.5 line in the brief. No ticket exists, so subjects have no `T<ticket>:` prefix.
 
@@ -111,4 +111,4 @@ the `lexical` reranker, `/v1/search` and the write endpoints. Departures from, a
 9. New settings `ELASTICSEARCH_TIMEOUT_SECONDS` (30) and `ELASTICSEARCH_REPLICAS` (0); `Principal.site` property;
    `IndexMismatchError` (503) for an index built with another embedding model.
 10. Existing tests that used `501` on the search and write endpoints as "got past authentication" now accept any status
-    other than 401, 403 and 429 (`/v1/answer` stays 501 until the LLM work item).
+    other than 401, 403 and 429 (`/v1/answer` was 501 at that stage).

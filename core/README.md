@@ -7,8 +7,8 @@ the LLM, the crawler and the widget plug into.
 **Status: ingestion and search.** The write path (`PUT`/`DELETE` documents, `documents:bulk`, reindex by generation),
 `/v1/search` (hybrid BM25 + kNN, RRF in the core) and `/v1/health` work against the real Elasticsearch, with
 the interim stand-ins for the embedder and reranker (see [Ingestion and search](#ingestion-and-search)).
-`/v1/answer` still answers `501` problem+json until the LLM work item fills it in (see
-[Extension points](#extension-points)).
+`/v1/answer` streams results and a cited summary (see [Answers](#answers)); the pluggable parts are in
+[Extension points](#extension-points).
 
 ## Setup
 
@@ -50,7 +50,7 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `APP_ENV` | `local` | `local`, `int`, `qa`, `pp`, `prod`. Outside `local` the app **refuses to start** unless `ADMIN_PASSWORD` is set and is not `admin` |
 | `DATABASE_URL` | `sqlite:///./aisearch.db` | Tenant and key store (SQLAlchemy URL; MariaDB later) |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | `admin`, `admin` (local only) | The one admin account |
-| `INDEX_BACKEND`, `EMBEDDER` (`hashing`), `RERANKER` (`none`, `lexical`), `LLM_PROVIDER`, `RATE_LIMITER`, `SOURCE_CONNECTOR` | `elasticsearch`, `hashing`, `none`, `stub`, `memory`, `sitemap` | Implementation to use, by name |
+| `INDEX_BACKEND`, `EMBEDDER` (`hashing`), `RERANKER` (`none`, `lexical`), `LLM_PROVIDER`, `RATE_LIMITER` | `elasticsearch`, `hashing`, `none`, `stub`, `memory` | Implementation to use, by name (an unknown name stops the start and lists the available ones) |
 | `ELASTICSEARCH_URL`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` | local ES | Elasticsearch access |
 | `ELASTICSEARCH_TIMEOUT_SECONDS`, `ELASTICSEARCH_REPLICAS` | `30`, `0` | Request timeout; replicas of a new site index (0 on a single node, 1 in production) |
 | `RATE_LIMIT_*` | governance.md section 4 | Per-site and per-visitor limits |
@@ -60,7 +60,9 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `LLM_FIRST_TOKEN_TIMEOUT_SECONDS`, `LLM_TOTAL_TIMEOUT_SECONDS` | `5`, `20` | Past either, the answer is degraded (`llm_timeout`) |
 | `LLM_DAILY_TOKEN_BUDGET_PER_SITE` | `0` (unlimited) | In memory, per process. Over it: degraded (`budget_exceeded`) |
 | `LLM_INPUT_USD_PER_MTOK`, `LLM_OUTPUT_USD_PER_MTOK`, `LLM_CACHE_READ_USD_PER_MTOK`, `LLM_CACHE_WRITE_USD_PER_MTOK` | `4`, `20`, `0.20`, `5` | Rates for the cost metric (Opus 5.5 list prices) |
-| `CRAWLER_BASE_URL`, `CRAWLER_ALLOWED_HOSTS`, `CRAWLER_MAX_PAGES`, `CRAWLER_CONCURRENCY`, `CRAWLER_DELAY_SECONDS` | unset, none, `5000`, `4`, `0.5` | Only for building the `sitemap` connector through the registry; the `crawl` command takes options instead |
+| `CRAWLER_BASE_URL`, `CRAWLER_ALLOWED_HOSTS`, `CRAWLER_MAX_PAGES`, `CRAWLER_CONCURRENCY`, `CRAWLER_DELAY_SECONDS` | unset | The `crawl` command's defaults, which its options override (`--base-url`, `--allowed-host`, `--max-pages`, `--concurrency`, `--delay`). What neither sets is the crawler's own default: 5000 pages, 4 requests in flight, 0.5 s between requests to a host |
+| `MAX_BODY_BYTES`, `MAX_SMALL_BODY_BYTES` | 16 MiB, 64 KiB | Largest request body: `PUT /v1/documents/{id}` and `POST /v1/documents:bulk` take the first, every other route the second (413 problem+json over it) |
+| `HEALTH_TIMEOUT_SECONDS`, `HEALTH_CACHE_SECONDS` | `2`, `5` | Deadline of one dependency probe; how long its result is shared by `/health`, `/ready`, `/v1/health` and `/metrics` (`0`: probe every call) |
 | `WIDGET_DIR` | the repo's `widget/` | Where the `<ai-search>` modules are served from (see [Widget and demo page](#widget-and-demo-page)) |
 | `LOG_LEVEL` | `INFO` | JSON logs on stdout |
 
@@ -120,10 +122,13 @@ not followed. Content type is `text/javascript`.
   `max-age=300, must-revalidate` with an `ETag` (304 on a match). `/widget/<version>/<file>`, where `<version>` is the
   `version` in `widget/package.json` (a different one is 404), is `immutable` for a year, and the relative imports stay
   under the same prefix. Embed the versioned URL in production and bump the version to release.
-- **CORS:** the `Origin` is echoed when its host is a registered domain of any enabled site (cached for a minute),
-  otherwise no `Access-Control-Allow-Origin`: the browser refuses the module. No credentials. Public-key calls to
-  `/v1/search` and `/v1/answer` keep their own rule (`X-Search-Key` responses echo the Origin; the domain check on the
-  key is the access control).
+- **CORS:** one origin policy (`aisearch/api/origins.py`) serves the widget files and the public-key routes: the `Origin`
+  is echoed when its host is a registered domain of an **enabled** site (read from the tenant store at most once a
+  minute, one reader at a time), otherwise there is no `Access-Control-Allow-Origin` and the browser refuses. On
+  `/v1/search` and `/v1/answer` that means a preflight from another origin gets a bare `204` without allow headers, and
+  an `X-Search-Key` response is only readable from a registered origin (a refused origin sees a CORS error rather than
+  the 403 body). No credentials. The domain check on the key stays the access control; a site added or disabled shows
+  up in CORS within the minute.
 
 **`/demo/{site_slug}`** exists only with `APP_ENV=local` (404 elsewhere; the route is not registered). It is a
 plugin-less page: the widget from `/widget/ai-search.js`, `endpoint="/v1"` on the same origin, so search and answer go
@@ -181,7 +186,8 @@ What it does and honours:
   Same-host only; a redirect off the allowed hosts is not followed.
 - **Manners:** `robots.txt` `Disallow` (the group naming this crawler, else `*`; `*` and `$` wildcards, longest match,
   `Crawl-delay` as a minimum delay), `noindex` in `<meta name="robots">` and `X-Robots-Tag`, a delay per host,
-  bounded concurrency, request deadline, retries with backoff on 5xx and 429 (`Retry-After` honoured), non-HTML skipped
+  bounded concurrency, request deadline, retries with backoff on 5xx and 429 (`Retry-After` honoured, as seconds or an
+  HTTP date), non-HTML skipped
   before the body is downloaded. An unreachable `robots.txt` (5xx) means the host is skipped for the run.
 - **Extraction:** title from `og:title`, `<title>` or `<h1>` (a trailing site name is cut); body from `main`,
   `[role=main]` or a single `article`, else `body`, without navigation, header/footer, sidebars, forms, scripts, cookie
@@ -200,6 +206,8 @@ What it does and honours:
 - **Secrets and logs:** the key is read from the environment or a file and sent only as `Authorization: Bearer`. Plain
   `http://` to a non-local core is refused (`--allow-insecure-http` overrides). Logs carry counts and URLs, never bodies
   or keys. The core limits bulk calls per site (10 a minute by default); a 429 is retried after `Retry-After`.
+- **Defaults:** the options above default to the `CRAWLER_*` settings, then to the crawler's own values
+  (`aisearch/connectors/fetch.py` and `sitemap.py` hold them once).
 
 The crawler tests run against a fixture site and a fake core served on 127.0.0.1; nothing else is fetched.
 
@@ -209,14 +217,14 @@ The crawler tests run against a fixture site and a fake core served on 127.0.0.1
 
 | Metric | Labels | Use |
 | --- | --- | --- |
-| `aisearch_http_requests_total` | `method`, `route` (template), `status` | Request rate; **error rate by route** is the `5..` share of the same route |
+| `aisearch_http_requests_total` | `method`, `route` (template, e.g. `/v1/documents/{id}`), `status` | Request rate; **error rate by route** is the `5..` share of the same route |
 | `aisearch_http_request_duration_seconds` | `method`, `route` | Latency p50/p95/p99 (an answer stream counts until it ends) |
 | `aisearch_answers_total` | `degraded_reason` (`none`, the governance enum, `error`, `disconnected`) | **Degraded answers by reason** |
 | `aisearch_answer_first_token_seconds` | none | Time to first token |
 | `aisearch_llm_tokens_total` | `tenant`, `kind` | Tokens by site (the documented bounded `tenant` exception) |
 | `aisearch_llm_cost_usd_total` | `tenant` | Estimated cost by site |
 | `aisearch_search_queries_total` | `endpoint` (`search`, `answer`), `locale`, `outcome` (`results`, `no_result`) | **No-result rate**; first page of a search only |
-| `aisearch_dependency_up` | `dependency` (`index`, `llm`, `tenant_store`) | Dependency health, probed at every scrape and health call |
+| `aisearch_dependency_up` | `dependency` (`index`, `llm`, `tenant_store`) | Dependency health, probed when a scrape or health call finds the shared result older than 5 s |
 
 No-result rate is by locale, not by site: `tenant` is allowed on the token and cost series only. Not exported yet:
 per-dependency latency, breaker state, rate-limit 429 by scope (the 429 count by route is in the request counter),
@@ -262,11 +270,12 @@ aisearch/
   config.py         pydantic-settings, check_startup() (admin password guard)
   interfaces.py     the abstract interfaces (see below)
   models.py         canonical Document, Hit, answer events, Chunk, Passage, ...
-  registry.py       name -> implementation, from configuration
+  registry.py       name -> implementation tables (index backend, embedder, reranker, LLM, rate limiter)
   services.py       wired components of a running app
   auth.py           key scopes, Origin check, Principal
   errors.py         AppError family -> problem+json
-  api/              routers (v1/, admin.py, platform.py, widget.py, demo.py), deps, schemas, problems, sse, middleware
+  api/              routers (v1/, admin.py, platform.py, widget.py, demo.py), deps, schemas, problems, sse, middleware,
+                    origins.py (who may read responses cross-origin)
   tenants/          tenant and key tables, key hashing, TenantService, domains
   ratelimit/        in-memory limiter, visitor identity, per-endpoint policy
   llm/              stub.py, claude.py (Claude provider), prompt.py (versioned prompt),
@@ -279,7 +288,9 @@ aisearch/
   ingestion/          clean.py (HTML to text), chunking.py, service.py (validate, embed, upsert, reindex)
   retrieval.py        retrieve(): BM25 + kNN, RRF fusion, optional rerank
   searching.py        /v1/search: hits per document, snippets, cursor
-  text.py             folding, tokens and stop words shared by the stand-ins
+  text.py             folding, tokens, stop words and whitespace cleaning shared by the stand-ins and the cleaners
+  net.py              check_core_url, Retry-After parsing and backoff, shared by the crawler and the eval client
+  embedcache.py       LRU of query embeddings (keyed by model version and a digest of the query)
   cli.py            admin CLI and the `crawl` command
   connectors/       sitemap crawler: sitemap.py (SourceConnector), fetch.py, robots.py, push.py (core client)
   extract/          HTML to canonical document: html.py, urls.py, dates.py
@@ -294,8 +305,8 @@ chunks of up to 256 words with 32 words of overlap, embedded with the title pref
 with all chunks of the id replaced (a shorter new page leaves no old tail). `PUT` is synchronous and answers 201 or
 200; `documents:bulk` validates per document (`rejected[]` with the problem and the JSON pointer into the request;
 later duplicates of an id in a batch are rejected too) and the batch limits are the request model's (500 documents,
-200 000 characters per body) plus the 16 MiB body limit, enforced from `Content-Length` and, for chunked uploads,
-from the bytes read.
+200 000 characters per body) plus the 16 MiB body limit of these two routes (every other route takes 64 KiB), enforced from
+`Content-Length` and, for chunked uploads, from the bytes read.
 
 **Index** (`aisearch/backends/elasticsearch.py`). Per site, `<alias>-v1-<model_version>` behind the alias
 `<prefix>-<tenant slug>`, with `french`-style (`fr_text`) and English (`en_text`) analyzers chosen by locale, a 1024
@@ -315,8 +326,10 @@ index and an alias switch; the model version check keeps the two from mixing.
 
 ## Extension points
 
-Each follow-up work item implements an interface, registers it by name in `aisearch/registry.py` (one line, or
-`registry.register(...)` from its module) and selects it with the environment variable. The app does not change.
+Each follow-up work item implements an interface, imports it in `aisearch/registry.py` and adds one line to that
+kind's table (`INDEX_BACKENDS`, `EMBEDDERS`, `RERANKERS`, `LLM_PROVIDERS`, `RATE_LIMITERS`: name to a factory, normally
+the class's `from_settings`), then selects it with the environment variable. The app does not change. Tests that need a
+fake add it to the table for the length of the test (`tests/conftest.py` restores the tables).
 Read the docstrings in [`aisearch/interfaces.py`](aisearch/interfaces.py): they are the specification. Common
 rules: methods are `async`; build with `from_settings(settings)`; release in `aclose()`; address only
 `site.index_alias`; never log keys, document bodies or query text at INFO.
@@ -324,22 +337,24 @@ rules: methods are `async`; build with `from_settings(settings)`; release in `ac
 | Interface | Selected by | Implement in | What an implementation must do |
 | --- | --- | --- | --- |
 | `IndexBackend` | `INDEX_BACKEND` | `aisearch/backends/elasticsearch.py` (done) | One index per site behind `site.index_alias`; `upsert_document` replaces **all** chunks of a document id; `delete_document`, `delete_documents(doc_type, locale)` (returns documents, not chunks); `mark_generation` and `purge_stale` with the refreshed-in-generation rule and persisted, shared state (404 if never marked, 409 after completion, idempotent); `bm25_search` and `knn_search` as separate calls with locale, type and taxonomy filters, fusion and rerank stay in the core; one embedding model version per index; `health` never raises |
-| `Embedder` | `EMBEDDER` (`hashing`, `bge-m3`) | `aisearch/embedders/hashing.py` (done: deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
-| `Reranker` | `RERANKER` (`none`, `lexical`, `bge-reranker`) | `aisearch/rerankers/lexical.py` (done, stand-in), later `bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
+| `Embedder` | `EMBEDDER` (`hashing`; `bge-m3` planned) | `aisearch/embedders/hashing.py` (done: deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
+| `Reranker` | `RERANKER` (`none`, `lexical`; `bge-reranker` planned) | `aisearch/rerankers/lexical.py` (done, stand-in), later `bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
 | `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
-| `SourceConnector` | `SOURCE_CONNECTOR` (`sitemap`) | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
+| `SourceConnector` | no switch: the `crawl` command builds the connector (`SitemapConnector.from_settings` reads `CRAWLER_*`) | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
 | `RateLimiter` | `RATE_LIMITER` (`memory`) | `aisearch/ratelimit/memory.py` (a Redis one later) | `hit(checks)` charges all checks atomically or none, returns the longest `Retry-After`; counters shared across API nodes in production; keys never hold a raw IP |
 
 The endpoints are in `aisearch/api/v1/documents.py`, `aisearch/api/v1/search.py` and `aisearch/api/v1/answer.py`;
 handlers stay thin and call a service. Authentication, scope enforcement, rate limits and request validation are
-wired through `SecretPrincipal`, `BulkPrincipal`, `SearchPrincipal` and `AnswerPrincipal`; `principal.site` is the
-`SiteRef` for the interfaces.
+wired through `SecretPrincipal`, `BulkPrincipal`, `SearchPrincipal` and `AnswerPrincipal` (the last two also check
+the request's `locale` against the site's, so a read handler cannot skip it); `principal.site` is the `SiteRef` for
+the interfaces.
 
 ## Answers
 
 `POST /v1/answer` retrieves with `aisearch.retrieval.retrieve(services, site, RetrievalQuery) -> list[Passage]` (tests override
 the `get_retrieve` dependency), then streams
-`results`, the LLM's `group`, `summary.delta` and `citation` events, and `done`. Any LLM problem (no credentials,
+`results` (the same hits, snippets and scores as `/v1/search` for that query), the LLM's `group`, `summary.delta` and
+`citation` events, and `done`. Any LLM problem (no credentials,
 error, first token over 5 s, total over 20 s, refusal, rejected output, over budget, answers off, redaction
 failure) ends in the plain results and `done` with `degraded: true` and a `reason`. Only a bug after the first byte
 becomes an `error` event. The visitor's query is redacted (`redaction.py`) before it enters the prompt; retrieval

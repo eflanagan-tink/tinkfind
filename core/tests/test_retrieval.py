@@ -89,6 +89,29 @@ async def test_retrieve_survives_one_failing_leg_but_not_both(app: FastAPI) -> N
         await retrieve(services, SITE, query)
 
 
+async def test_a_repeated_query_is_embedded_once_per_model_version(app: FastAPI) -> None:
+    await seed(app)
+    services = services_of(app)
+    embedder = services.embedder
+    embedded: list[str] = []
+    embed = embedder.embed
+
+    async def counting(texts, **kwargs):  # type: ignore[no-untyped-def]
+        embedded.extend(texts)
+        return await embed(texts, **kwargs)
+
+    embedder.embed = counting  # type: ignore[method-assign]
+    query = RetrievalQuery("changer billet", "fr", 10)
+    first = await retrieve(services, SITE, query)
+    again = await retrieve(services, SITE, query)
+    assert embedded == ["changer billet"]  # the second retrieval reused the vector
+    assert [p.chunk_id for p in again] == [p.chunk_id for p in first]
+
+    embedder.model_version = "another-model"  # type: ignore[misc]
+    await retrieve(services, SITE, query)
+    assert embedded == ["changer billet", "changer billet"]
+
+
 async def test_a_configured_reranker_reorders_and_marks_the_passages(app: FastAPI) -> None:
     await seed(app)
     services = services_of(app)
