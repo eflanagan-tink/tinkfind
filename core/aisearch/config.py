@@ -43,7 +43,6 @@ class Settings(BaseSettings):
     reranker: str = "none"
     llm_provider: str = "stub"
     rate_limiter: str = "memory"
-    source_connector: str = "sitemap"
 
     # Sitemap crawler (the "sitemap" source connector; the crawl CLI takes the same as options).
     crawler_base_url: str | None = None

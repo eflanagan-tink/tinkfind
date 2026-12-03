@@ -135,7 +135,7 @@ class UnavailableLLM(SelfTestLLM):
 
 def register_llm(provider: Callable[[], LLMProvider]) -> str:
     """Register ``provider`` as the ``llm_provider`` named ``selftest`` and return the name."""
-    registry.register("llm_provider", "selftest", lambda _settings: provider())
+    registry.LLM_PROVIDERS["selftest"] = lambda _settings: provider()
     return "selftest"
 
 

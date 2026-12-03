@@ -20,7 +20,6 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from aisearch import registry
 from aisearch.cli import app as cli_app
 from aisearch.config import Settings
 from aisearch.connectors.fetch import FetchConfig, Fetcher
@@ -609,10 +608,10 @@ def test_cli_refuses_the_key_over_plain_http_to_a_remote_host(site: LocalServer)
     assert site.requests == []
 
 
-def test_registry_builds_the_sitemap_connector_from_settings():
+def test_the_sitemap_connector_builds_from_settings():
     settings = Settings(
         crawler_base_url="https://www.example.com/", crawler_allowed_hosts="a.test, b.test"
     )
-    connector = registry.create_source_connector(settings)
+    connector = SitemapConnector.from_settings(settings)
     assert isinstance(connector, SitemapConnector)
     assert connector.config.hosts() == {"www.example.com", "a.test", "b.test"}

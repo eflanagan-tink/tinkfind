@@ -7,11 +7,11 @@ Every metric is computed per repeat, then reported as the mean over repeats with
 
 from __future__ import annotations
 
-import datetime as dt
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+from aisearch.db import utcnow
 from aisearch.evals import HARNESS_VERSION
 from aisearch.evals.client import AnswerOutcome
 from aisearch.evals.metrics import (
@@ -278,7 +278,7 @@ def build_report(
     sources = Counter(q.source or "unknown" for q in queries)
     return {
         "harness_version": HARNESS_VERSION,
-        "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        "generated_at": utcnow().isoformat(timespec="seconds"),
         "core_url": core_url,
         "core_health": run.health,
         "queries_file": queries_file,

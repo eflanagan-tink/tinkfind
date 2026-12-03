@@ -18,25 +18,24 @@ from __future__ import annotations
 
 import asyncio
 import json
-import random
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
 from aisearch.connectors.sitemap import SitemapConnector
+from aisearch.db import utcnow
 from aisearch.logconfig import get_logger
 from aisearch.models import SiteRef
+from aisearch.net import backoff_delay, retry_after_seconds
 
 log = get_logger(__name__)
 
 MAX_BATCH_DOCUMENTS = 500  # openapi.yaml: BulkRequest.documents maxItems
 MAX_BATCH_BYTES = 8 * 1024 * 1024  # the core refuses bodies over 16 MiB; stay well under
 _RETRY_STATUSES = frozenset({429}) | frozenset(range(500, 600))
-_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class CoreError(Exception):
@@ -48,19 +47,8 @@ class CoreError(Exception):
 
 
 def new_generation(*, incremental: bool = False, now: datetime | None = None) -> str:
-    stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    stamp = (now or utcnow()).strftime("%Y%m%dT%H%M%SZ")
     return f"inc-{stamp}" if incremental else stamp
-
-
-def check_core_url(url: str, *, allow_insecure: bool = False) -> str:
-    """The core URL without a trailing slash. The key travels in clear over plain http, so that
-    is refused except to this machine (TLS ends at NetScaler in the real environments)."""
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError(f"Not a valid core URL: {url!r}")
-    if parts.scheme == "http" and parts.hostname not in _LOOPBACK and not allow_insecure:
-        raise ValueError("Refusing to send the site key over plain http to a remote host.")
-    return url.rstrip("/")
 
 
 class CoreClient:
@@ -103,7 +91,7 @@ class CoreClient:
 
     async def _post(self, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         for attempt in range(self._max_retries + 1):
-            wait = self._backoff * (2**attempt)
+            retry_after: float | None = None
             try:
                 response = await self._client.post(
                     f"{self._base}{path}", json=body, headers=self._headers
@@ -116,11 +104,12 @@ class CoreClient:
                     return response.json()
                 if response.status_code not in _RETRY_STATUSES or attempt >= self._max_retries:
                     raise CoreError(_problem(response), status=response.status_code)
-                retry_after = response.headers.get("retry-after", "")
-                if retry_after.isdigit():
-                    wait = max(wait, float(retry_after))
-            wait = min(wait, self._max_backoff)
-            await asyncio.sleep(wait + random.uniform(0, wait * 0.1))  # noqa: S311 - jitter
+                retry_after = retry_after_seconds(response.headers)
+            await asyncio.sleep(
+                backoff_delay(
+                    attempt, base=self._backoff, cap=self._max_backoff, retry_after=retry_after
+                )
+            )
         raise AssertionError("unreachable")  # pragma: no cover
 
 

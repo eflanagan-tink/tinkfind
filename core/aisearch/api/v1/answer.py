@@ -16,28 +16,16 @@ from aisearch.answering import Retrieve, prepare_answer, stream_answer_events
 from aisearch.api.deps import AnswerPrincipal, ServicesDep
 from aisearch.api.schemas import AnswerRequest, Problem
 from aisearch.api.sse import SSE_HEADERS, SSE_MEDIA_TYPE, format_event, with_keepalive
-from aisearch.errors import NotImplementedYetError
-from aisearch.models import Passage
+from aisearch.retrieval import retrieve
 
 router = APIRouter(tags=["Search"])
 
 _errors = {code: {"model": Problem} for code in (400, 401, 403, 422, 429, 503)}
 
 
-async def _retrieval_missing(*_: object) -> list[Passage]:
-    raise NotImplementedYetError("answer (retrieval is not available yet)")
-
-
 def get_retrieve() -> Retrieve:
-    """The retrieval function: ``aisearch.retrieval.retrieve`` (hybrid search, fusion, rerank).
-    Until that module exists the endpoint answers 501, after the request has validated. Tests
-    override this dependency."""
-    try:
-        from aisearch.retrieval import retrieve
-    except ModuleNotFoundError as exc:
-        if exc.name != "aisearch.retrieval":
-            raise
-        return _retrieval_missing
+    """The retrieval function (:func:`aisearch.retrieval.retrieve`). Tests override this
+    dependency."""
     return retrieve
 
 

@@ -16,6 +16,7 @@ import httpx
 from prometheus_client.parser import text_string_to_metric_families
 
 from aisearch.evals.metrics import DocRef
+from aisearch.net import retry_after_seconds
 
 COST_METRIC = "aisearch_llm_cost_usd_total"
 # An answer stream shows model output with the first of these events.
@@ -89,11 +90,8 @@ class CoreClient:
         """Sleep for a 429 and say whether to try again."""
         if response.status_code != 429 or attempt >= self._max_retries:
             return False
-        try:
-            wait = float(response.headers.get("Retry-After", "1"))
-        except ValueError:
-            wait = 1.0
-        await self._sleep(min(max(wait, 0.0), self._max_retry_wait))
+        wait = retry_after_seconds(response.headers)
+        await self._sleep(min(1.0 if wait is None else wait, self._max_retry_wait))
         return True
 
     async def search(self, query: str, locale: str, index: int, limit: int = 10) -> SearchOutcome:

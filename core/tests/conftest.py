@@ -60,8 +60,11 @@ class TenantKeys:
 
 
 @pytest.fixture(autouse=True)
-def _register_fake_index() -> None:
-    registry.register("index_backend", "fake", lambda _settings: FakeIndex())
+def _registry_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake index is selectable as ``fake``; entries a test adds are gone after it."""
+    for name in ("INDEX_BACKENDS", "EMBEDDERS", "RERANKERS", "LLM_PROVIDERS", "RATE_LIMITERS"):
+        monkeypatch.setattr(registry, name, dict(getattr(registry, name)))
+    registry.INDEX_BACKENDS["fake"] = lambda _settings: FakeIndex()
 
 
 @pytest.fixture

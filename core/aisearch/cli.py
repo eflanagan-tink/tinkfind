@@ -259,18 +259,13 @@ def crawl(
     what the crawl did not see. With --since, only changed pages are sent and nothing is
     deleted. Needs the site's secret key (AISEARCH_SITE_KEY or --key-file) unless --dry-run.
     """
-    from aisearch.connectors.push import (
-        CoreClient,
-        CoreError,
-        check_core_url,
-        new_generation,
-        run_crawl,
-    )
+    from aisearch.connectors.push import CoreClient, CoreError, new_generation, run_crawl
     from aisearch.connectors.sitemap import CrawlConfig, SitemapConnector
     from aisearch.extract.dates import parse_timestamp
     from aisearch.extract.html import TypeRule
     from aisearch.logconfig import configure_logging
     from aisearch.models import SiteRef
+    from aisearch.net import check_core_url
 
     configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
     since_at: datetime | None = None

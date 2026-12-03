@@ -45,6 +45,7 @@ from urllib.parse import quote
 import httpx
 
 from aisearch.config import Settings
+from aisearch.db import utcnow
 from aisearch.errors import IndexMismatchError, UnavailableError
 from aisearch.interfaces import (
     GenerationClosedError,
@@ -78,10 +79,6 @@ def _language(locale: str) -> str:
 def _iso(moment: datetime) -> str:
     """RFC 3339 UTC with milliseconds (the precision of an Elasticsearch ``date``)."""
     return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _now() -> datetime:
-    return datetime.now(UTC)
 
 
 def index_name(alias: str, model_version: str) -> str:
@@ -232,7 +229,7 @@ class ElasticsearchIndexBackend(IndexBackend):
         shards: int = 1,
         replicas: int = 0,
         health_timeout: float = 2.0,
-        clock: Callable[[], datetime] = _now,
+        clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._client = client
         self._shards = shards
