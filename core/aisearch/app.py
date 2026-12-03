@@ -1,0 +1,80 @@
+"""FastAPI app factory.
+
+Run with ``uvicorn aisearch.app:create_app --factory``. The factory refuses to build the app
+(raising :class:`~aisearch.errors.ConfigError`) when the configuration is unsafe, so the process
+exits instead of serving.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from aisearch import SERVICE_NAME, __version__
+from aisearch.api import admin, platform
+from aisearch.api.middleware import (
+    BodyLimitMiddleware,
+    CorsMiddleware,
+    RequestContextMiddleware,
+)
+from aisearch.api.problems import register_problem_handlers
+from aisearch.api.v1 import router as v1_router
+from aisearch.config import Settings, check_startup
+from aisearch.db import create_tables
+from aisearch.logconfig import configure_logging, get_logger
+from aisearch.services import Services, build_services
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    check_startup(settings)
+    configure_logging(settings.log_level)
+    log = get_logger(__name__)
+
+    services = build_services(settings)
+    if settings.is_local:
+        create_tables(services.engine)  # elsewhere: `python -m aisearch.cli init-db`
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        log.info(
+            "startup",
+            app_env=settings.app_env,
+            version=__version__,
+            index_backend=services.index.name,
+            llm_provider=services.llm.name,
+            llm_model=services.llm.model,
+            rate_limiter=services.limiter.name,
+        )
+        yield
+        await services.aclose()
+        log.info("shutdown")
+
+    docs = settings.is_local  # interactive docs only on a developer machine
+    app = FastAPI(
+        title="Tink AI Search core API",
+        version=__version__,
+        description=f"{SERVICE_NAME}. The contract of record is docs/api/openapi.yaml.",
+        lifespan=lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if docs else None,
+    )
+    app.state.services = services
+    app.state.settings = settings
+
+    register_problem_handlers(app)
+    app.include_router(v1_router)
+    app.include_router(platform.router)
+    app.include_router(admin.router)
+
+    # The last one added is the outermost.
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_body_bytes)
+    app.add_middleware(CorsMiddleware)
+    app.add_middleware(RequestContextMiddleware, metrics=services.metrics)
+    return app
+
+
+__all__ = ["Services", "create_app"]
