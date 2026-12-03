@@ -13,6 +13,7 @@ from aisearch import registry
 from aisearch.config import Settings
 from aisearch.db import make_engine, make_session_factory
 from aisearch.interfaces import Embedder, IndexBackend, LLMProvider, RateLimiter, Reranker
+from aisearch.llm.budget import TokenBudget
 from aisearch.metrics import Metrics
 from aisearch.ratelimit.identity import VisitorHasher
 from aisearch.ratelimit.policy import RateLimitPolicy
@@ -28,6 +29,11 @@ class Services:
     limiter: RateLimiter
     policy: RateLimitPolicy
     metrics: Metrics = field(default_factory=Metrics)
+
+    @cached_property
+    def llm_budget(self) -> TokenBudget:
+        """Daily LLM tokens used per site (in memory, per process)."""
+        return TokenBudget(self.settings.llm_daily_token_budget_per_site)
 
     @cached_property
     def embedder(self) -> Embedder:

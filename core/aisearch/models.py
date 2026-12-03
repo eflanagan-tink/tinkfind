@@ -197,16 +197,36 @@ class AnswerDoneEvent(BaseModel):
 
 
 class AnswerUsageEvent(BaseModel):
-    """Internal only, never sent to clients: token accounting for cost and budgets."""
+    """Internal only, never sent to clients: token accounting for cost and budgets.
+
+    ``tokens_in`` is every prompt token (uncached, cache reads and cache writes together) and
+    ``tokens_out`` every generated token, thinking included. ``cache_read_tokens`` and
+    ``cache_write_tokens`` are the parts of ``tokens_in`` billed at the cache rates.
+    """
 
     sse_event: ClassVar[str | None] = None
     tokens_in: int = 0
     tokens_out: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
+
+class AnswerDeclinedEvent(BaseModel):
+    """Internal only: the retrieved passages do not support an answer. The core then sends a
+    fixed, localised "no answer" sentence as the summary (no citations, not degraded)."""
+
+    sse_event: ClassVar[str | None] = None
 
 
 # What an LLMProvider yields. The core adds `results` and `done` itself and drops
 # anything that does not validate (citations or links outside the site's index).
-AnswerEvent = AnswerGroupEvent | AnswerSummaryDeltaEvent | AnswerCitationEvent | AnswerUsageEvent
+AnswerEvent = (
+    AnswerGroupEvent
+    | AnswerSummaryDeltaEvent
+    | AnswerCitationEvent
+    | AnswerUsageEvent
+    | AnswerDeclinedEvent
+)
 
 
 class DependencyStatus(BaseModel):
@@ -302,8 +322,10 @@ class GenerationState:
 
 @dataclass(frozen=True, slots=True)
 class AnswerInput:
-    """What an LLMProvider is given: the query and the retrieved passages. Nothing else."""
+    """What an LLMProvider is given: the (already redacted) query and the retrieved passages.
+    ``model`` is the site's model override, ``None`` for the provider's default."""
 
     query: str
     locale: str
     passages: tuple[Passage, ...]
+    model: str | None = None

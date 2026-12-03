@@ -276,6 +276,12 @@ class LLMBudgetExceededError(LLMError):
     reason = "budget_exceeded"
 
 
+class LLMOutputRejectedError(LLMError):
+    """The model refused, was cut off, or produced output that does not follow the protocol."""
+
+    reason = "output_rejected"
+
+
 class LLMProvider(Component):
     """The only way the core talks to an LLM (ADR-0004). The LLM does two jobs: organise the
     retrieved results (group and order them) and summarise their content with citations. It
@@ -284,8 +290,9 @@ class LLMProvider(Component):
     The provider receives only the query and the retrieved passages (already redacted of
     personal information by the core) and yields events in the order of the SSE stream:
     zero or more ``AnswerGroupEvent``, interleaved ``AnswerSummaryDeltaEvent`` and
-    ``AnswerCitationEvent``, and ``AnswerUsageEvent`` (internal, for token and cost
-    accounting) at the end. The core emits ``results`` and ``done`` itself, and validates
+    ``AnswerCitationEvent`` (or one ``AnswerDeclinedEvent`` when the passages do not support an
+    answer), and ``AnswerUsageEvent`` (internal, for token and cost accounting) at the end, also
+    when it then raises. The core emits ``results`` and ``done`` itself, and validates
     everything that comes back: indexed content and model output are both untrusted, so it
     drops citations and group ids that are not in the retrieved set.
 
@@ -294,6 +301,12 @@ class LLMProvider(Component):
 
     name: str  # e.g. "stub", "claude"
     model: str  # model identifier reported in logs and health
+    prompt_version: str | None = None  # logged with every answer, None when there is no prompt
+
+    def available(self) -> bool:
+        """Whether a call can possibly work, decided without I/O (for example: credentials
+        are configured). ``False`` makes the core answer in degraded mode without calling."""
+        return True
 
     @abstractmethod
     def stream_answer(self, request: AnswerInput) -> AsyncIterator[AnswerEvent]:

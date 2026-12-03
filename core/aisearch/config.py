@@ -53,6 +53,27 @@ class Settings(BaseSettings):
     # Answers are behind a feature flag until the LLM acceptance criteria pass (ADR-0004).
     answers_enabled: bool = True
 
+    # The LLM (docs/governance.md sections 3 and 5, ADR-0004). Credentials are never settings: the
+    # Anthropic SDK reads ANTHROPIC_API_KEY (or an `ant auth login` profile) itself.
+    llm_model: str = "claude-opus-5-5"  # global default
+    # Per-site model override by tenant slug, as JSON: LLM_SITE_MODELS='{"demo": "claude-..."}'
+    llm_site_models: dict[str, str] = {}
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
+    # Thinking tokens count as output, so this is far above the ~150 words the prompt asks for.
+    llm_max_output_tokens: int = 4096
+    llm_max_input_tokens: int = 6000  # the core truncates passages to fit, never the model
+    llm_max_passages: int = 8  # chunks sent to the LLM (top N of the retrieved set)
+    llm_first_token_timeout_seconds: float = 5.0
+    llm_total_timeout_seconds: float = 20.0
+    # Daily token budget per site, input plus output. 0 means unlimited. In memory, per process:
+    # a shared store is needed once several API nodes run (governance section 4, TBD value).
+    llm_daily_token_budget_per_site: int = 0
+    # USD per million tokens (Claude Opus 5.5 list prices); replaced by the in-house rate later.
+    llm_input_usd_per_mtok: float = 4.0
+    llm_output_usd_per_mtok: float = 20.0
+    llm_cache_read_usd_per_mtok: float = 0.20
+    llm_cache_write_usd_per_mtok: float = 5.0
+
     # Health probes give up after this long so /v1/health itself stays fast.
     health_timeout_seconds: float = 2.0
 
