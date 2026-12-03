@@ -4,7 +4,7 @@
 //   <script type="module" src="/path/to/ai-search.js"></script>
 //   <ai-search endpoint="/ai-search/v1"></ai-search>
 
-import { DEFAULT_LOCALE, normaliseLocale, t, tPlural } from './i18n.js';
+import { DEFAULT_LOCALE, has, normaliseLocale, t, tPlural } from './i18n.js';
 import { allowedUrlSet, createSentenceChunker, organise } from './answer.js';
 import { markdownToPlainText, parseMarkdown, renderMarkdown } from './markdown.js';
 import { createSession } from './session.js';
@@ -50,29 +50,30 @@ function displayUrl(url) {
   }
 }
 
+/** True when `next` differs from `prev` (identity comparison, element by element). */
+const differs = (prev, next) => !prev || next.some((v, i) => v !== prev[i]);
+
 let counter = 0;
 
 export class AiSearch extends HTMLElement {
   static observedAttributes = ['endpoint', 'public-key', 'locale', 'answers', 'placeholder', 'heading-level'];
 
+  // `el.fetchImpl = fn` injects a fetch implementation (tests, demos); it is a
+  // plain property, deliberately not declared, so a value set before the
+  // element upgrades survives. Defaults to the global fetch.
+
   #id = `ai-search-${++counter}`;
-  #fetch = null;
   #session = null;
   #els = null;
   #renderTimer = 0;
   #announceTimer = 0;
   #clearTimer = 0;
   #chunker = createSentenceChunker();
-  #lastView = '';
+  #view = null; // {status, phase, degraded, loadingMore} of the last render
+  #rendered = null; // {lang, level} the static texts were last rendered for
+  #listInputs = null; // what the results list was last built from
+  #sourcesInput = null; // what the sources list was last built from
   #announceId = 0;
-
-  /** Inject a fetch implementation (tests, demos). Defaults to the global fetch. */
-  set fetchImpl(fn) {
-    this.#fetch = typeof fn === 'function' ? fn : null;
-  }
-  get fetchImpl() {
-    return this.#fetch;
-  }
 
   get locale() {
     return normaliseLocale(this.getAttribute('locale') || document.documentElement.lang || DEFAULT_LOCALE);
@@ -181,7 +182,7 @@ export class AiSearch extends HTMLElement {
 
     this.#session = createSession(
       () => ({
-        fetch: this.#fetch ?? undefined,
+        fetch: typeof this.fetchImpl === 'function' ? this.fetchImpl : undefined,
         endpoint: this.getAttribute('endpoint') ?? '',
         publicKey: this.getAttribute('public-key') || undefined,
         locale: this.locale,
@@ -218,42 +219,52 @@ export class AiSearch extends HTMLElement {
   // ---- rendering -----------------------------------------------------------
 
   #onChange(state) {
-    const view = `${state.status}|${state.answer.phase}|${state.answer.degraded}|${state.loadingMore}`;
-    const phaseChanged = view !== this.#lastView;
-    this.#lastView = view;
+    const { status, loadingMore, answer } = state;
+    const v = this.#view;
+    const phaseChanged =
+      !v || v.status !== status || v.phase !== answer.phase || v.degraded !== answer.degraded || v.loadingMore !== loadingMore;
+    this.#view = { status, phase: answer.phase, degraded: answer.degraded, loadingMore };
     this.#syncAnnouncer(state);
     if (phaseChanged) this.#renderNow();
     else if (!this.#renderTimer) this.#renderTimer = setTimeout(() => this.#renderNow(), RENDER_INTERVAL_MS);
   }
 
-  #renderNow(texts = false) {
+  /** `force`: an attribute that feeds the static texts changed. */
+  #renderNow(force = false) {
     clearTimeout(this.#renderTimer);
     this.#renderTimer = 0;
-    const e = this.#els;
     const s = this.#session.state;
     const lang = this.locale;
     const level = this.#level;
 
-    e.container.setAttribute('lang', lang);
-    if (texts || !e.label.textContent) {
-      e.label.textContent = t(lang, 'search.label');
-      e.submit.textContent = t(lang, 'search.submit');
+    const r = this.#rendered;
+    if (force || !r || r.lang !== lang || r.level !== level) {
+      this.#renderTexts(lang, level);
+      this.#rendered = { lang, level };
     }
+    this.#renderResults(s, lang, level);
+    this.#renderAnswer(s, lang);
+  }
+
+  /** Strings that depend only on the locale, heading level and placeholder. */
+  #renderTexts(lang, level) {
+    const e = this.#els;
+    e.container.setAttribute('lang', lang);
+    e.label.textContent = t(lang, 'search.label');
+    e.submit.textContent = t(lang, 'search.submit');
     e.input.setAttribute('placeholder', this.getAttribute('placeholder') ?? t(lang, 'search.placeholder'));
     for (const el of [e.resultsHeading, e.answerHeading]) el.setAttribute('aria-level', String(level));
     e.resultsHeading.textContent = t(lang, 'results.heading');
     e.answerHeading.textContent = t(lang, 'answer.heading');
     e.notice.textContent = t(lang, 'answer.notice');
-
-    this.#renderResults(s, lang, level);
-    this.#renderAnswer(s, lang);
+    e.generating.textContent = t(lang, 'answer.generating');
+    e.warning.textContent = t(lang, 'answer.degraded');
   }
 
   #problemText(lang, scope, problem) {
     const key = `${scope}.error`;
-    const base = t(lang, `${key}.${problem.status}`) !== `${key}.${problem.status}`
-      ? t(lang, `${key}.${problem.status}`)
-      : t(lang, key);
+    const specific = `${key}.${problem.status}`;
+    const base = t(lang, has(lang, specific) ? specific : key);
     return problem.requestId ? `${base} ${t(lang, 'error.reference', { id: problem.requestId })}` : base;
   }
 
@@ -275,31 +286,38 @@ export class AiSearch extends HTMLElement {
         s.status === 'error' ? this.#problemText(lang, 'results', s.searchError) : t(lang, 'results.moreError');
     }
 
-    e.list.replaceChildren();
+    // Rebuild the list only when what it shows changes: not on every stream tick.
     const grouped = s.answer.phase === 'done' && s.answer.groups.length > 0;
-    let position = 0;
-    const appendHits = (parent, hits) => {
-      const ul = h('ul', { class: 'results' });
-      for (const hit of hits) ul.appendChild(this.#resultItem(hit, ++position));
-      parent.appendChild(ul);
-    };
-    if (grouped) {
-      const { groups, rest } = organise(s.hits, s.answer.groups);
-      for (const g of groups) {
-        e.list.appendChild(h('div', { class: 'group-title', role: 'heading', 'aria-level': level + 1, text: g.title }));
-        appendHits(e.list, g.hits);
-      }
-      if (rest.length) {
-        e.list.appendChild(h('div', { class: 'group-title', role: 'heading', 'aria-level': level + 1, text: t(lang, 'results.rest') }));
-        appendHits(e.list, rest);
-      }
-    } else {
-      appendHits(e.list, s.hits);
+    const inputs = [s.hits, grouped ? s.answer.groups : null, lang, level];
+    if (differs(this.#listInputs, inputs)) {
+      this.#listInputs = inputs;
+      this.#renderList(s, lang, level, grouped);
     }
 
-    e.more.hidden = !(s.nextCursor && s.hitsFrom === 'search');
+    e.more.hidden = !s.canLoadMore;
     e.more.disabled = s.loadingMore;
     e.more.textContent = t(lang, s.loadingMore ? 'results.moreLoading' : 'results.more');
+  }
+
+  #renderList(s, lang, level, grouped) {
+    // Sections of the list: a title (only when grouped) and its hits.
+    let sections = [{ hits: s.hits }];
+    if (grouped) {
+      const { groups, rest } = organise(s.hits, s.answer.groups);
+      sections = groups.map((g) => ({ title: g.title, hits: g.hits }));
+      if (rest.length) sections.push({ title: t(lang, 'results.rest'), hits: rest });
+    }
+    const nodes = [];
+    let position = 0;
+    for (const { title, hits } of sections) {
+      if (title !== undefined) {
+        nodes.push(h('div', { class: 'group-title', role: 'heading', 'aria-level': level + 1, text: title }));
+      }
+      const ul = h('ul', { class: 'results' });
+      for (const hit of hits) ul.appendChild(this.#resultItem(hit, ++position));
+      nodes.push(ul);
+    }
+    this.#els.list.replaceChildren(...nodes);
   }
 
   #resultItem(hit, position) {
@@ -336,10 +354,7 @@ export class AiSearch extends HTMLElement {
     e.notice.hidden = a.degraded || a.phase === 'error';
 
     e.generating.hidden = !(streaming && !a.degraded);
-    e.generating.textContent = t(lang, 'answer.generating');
-
     e.warning.hidden = !a.degraded;
-    e.warning.textContent = t(lang, 'answer.degraded');
 
     e.answerError.hidden = a.phase !== 'error';
     if (a.phase === 'error') e.answerError.textContent = this.#problemText(lang, 'answer', a.error);
@@ -359,20 +374,24 @@ export class AiSearch extends HTMLElement {
       link.setAttribute('aria-label', t(lang, 'answer.source', { marker: link.dataset.marker, title: link.title }));
     }
 
-    e.sources.replaceChildren();
-    if (a.phase === 'done') {
-      for (const [marker, cite] of [...a.citations].sort((x, y) => x[0] - y[0])) {
-        e.sources.appendChild(
-          h('li', {}, h('a', {
-            href: cite.url,
-            rel: 'noopener noreferrer',
-            'data-source': 'citation',
-            'data-id': cite.id,
-            'data-title': cite.title,
-            text: `[${marker}] ${cite.title}`,
-          })),
-        );
-      }
+    // The sources list is final once the answer is done: rebuild only when that changes.
+    const citations = a.phase === 'done' ? a.citations : null;
+    if (citations !== this.#sourcesInput) {
+      this.#sourcesInput = citations;
+      e.sources.replaceChildren(
+        ...[...(citations ?? [])]
+          .sort((x, y) => x[0] - y[0])
+          .map(([marker, cite]) =>
+            h('li', {}, h('a', {
+              href: cite.url,
+              rel: 'noopener noreferrer',
+              'data-source': 'citation',
+              'data-id': cite.id,
+              'data-title': cite.title,
+              text: `[${marker}] ${cite.title}`,
+            })),
+          ),
+      );
     }
     e.sources.hidden = e.sources.childElementCount === 0;
   }

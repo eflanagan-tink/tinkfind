@@ -29,19 +29,21 @@ Try it with no backend: `cd widget && python3 -m http.server 8080 --bind 127.0.0
 | `endpoint` | required | Base URL of the proxy routes, e.g. `/ai-search/v1`. |
 | `public-key` | none | Sent as `X-Search-Key`. **Plugin-less sites only.** Never set a secret key here. |
 | `locale` | `<html lang>`, else `en` | `fr` or `en`. Used for the UI strings and as the request `locale`. Regional codes (`fr-CA`) become `fr`. |
-| `answers` | on | `off`, `false`, `0` or `no` disables the summary: only `/search` is called. |
+| `answers` | on | `off`, `false`, `0` or `no` disables the summary: only `/search` is called. With answers on, `/search` is called only as a fallback and for "Show more results" (see Behaviour). |
 | `placeholder` | localized | Placeholder of the search box. |
 | `heading-level` | `2` | Level of the "Results" and "Summary" headings (group titles use level + 1). |
 
-Properties and methods: `el.search(query)` runs a query (and fills the box), `el.cancel()` aborts in-flight requests, `el.value`, `el.focus()`, `el.fetchImpl = fn` replaces `fetch` (tests, demo mock).
+Properties and methods: `el.search(query)` runs a query (and fills the box), `el.cancel()` aborts in-flight requests, `el.value`, `el.focus()`, `el.fetchImpl = fn` (a plain property) replaces `fetch` (tests, demo mock).
 
 ## Behaviour
 
-- Submitting runs `/search` and `/answer` in parallel. The results list appears as soon as either returns hits; the summary streams in above it.
+- **Answers on (default): one request per query.** Submitting calls `/answer` only. The first page of hits is the stream's `results` event (so the core retrieves once per query, not twice); the list appears as soon as that event arrives and the summary streams in above it. `/search` is not called for the first page.
+- **Fallback.** If the stream fails before its `results` event (HTTP error, non-SSE reply, `error` event, cut or empty stream, network error), the widget calls `/search` for the first page so the list still shows; the summary panel shows its failure note. A failure after `results` keeps the stream's list and does not call `/search`.
+- **Answers off:** submitting calls `/search` only.
 - A new query aborts the previous query's requests (`AbortController`); a late response from an old query is ignored.
 - Once the stream is done and groups were sent, the list is re-rendered under the LLM's group headings; hits in no group follow as "Other results". Until then the list does not move.
 - `degraded: true` (in `results` or `done`): any partial summary is discarded and a "plain results" note is shown. Failures of `/answer` (HTTP error, `error` event, cut stream, non-SSE reply) show a note in the summary panel only; the results list is unaffected.
-- "Show more results" pages `/search` with `next_cursor` (the answer stream has no cursor).
+- "Show more results" always uses `/search`. After a `/search` first page it sends `next_cursor`. The answer stream has no cursor, so after a stream-sourced page (offered only when the page was full) the first click asks `/search` from the top with `limit` = hits shown + one page, keeps only the hits not already shown, and continues with `next_cursor` from then on.
 - No search-as-you-type: a request is sent only on submit, to bound LLM cost.
 
 ## Events
@@ -51,7 +53,7 @@ All bubble and cross the shadow boundary (`composed`). `detail` never contains k
 | Event | `detail` |
 | --- | --- |
 | `ai-search:search` | `{query, locale}` |
-| `ai-search:results` | `{query, count, source: 'search' \| 'more'}` |
+| `ai-search:results` | `{query, count, source: 'search' \| 'more'}` (`'search'` is the first page, whether it came from `/search` or from the answer stream's `results` event) |
 | `ai-search:answer-done` | `{query, degraded, reason}` |
 | `ai-search:error` | `{scope: 'search' \| 'answer', status}` (`0` = network) |
 | `ai-search:result-click` | `{url, title, id, position, source: 'result' \| 'citation' \| 'answer-link', query}` |
@@ -66,7 +68,7 @@ document.querySelector('ai-search').addEventListener('ai-search:result-click', (
 
 ## Theming
 
-Set any of these custom properties on `ai-search` (or an ancestor). The defaults meet WCAG 2.2 AA; if you change a colour, re-check the pair (`styles.js` lists them, `node --test widget/test/` checks the defaults).
+Set any of these custom properties on `ai-search` (or an ancestor). The defaults meet WCAG 2.2 AA; if you change a colour, re-check the pair (`widget/test/i18n-styles.test.js` lists the pairs, and `node --test widget/test/` checks the defaults).
 
 | Variable | Default | Used for |
 | --- | --- | --- |
@@ -112,7 +114,7 @@ Verified by calculation only (colour contrast, in the test suite). Not yet verif
 | File | Role |
 | --- | --- |
 | `ai-search.js` | The custom element: DOM, rendering, events, announcer |
-| `session.js` | Runs `/search` + `/answer`, cancellation, state (no DOM) |
+| `session.js` | Runs `/answer` (or `/search`), fallback, paging, cancellation, state (no DOM) |
 | `answer.js` | Pure stream reducer, grouping, request slot, sentence chunker |
 | `sse.js` | Incremental `text/event-stream` parser and `fetch` reader |
 | `markdown.js`, `urls.js` | Restricted markdown to DOM; URL gate |
