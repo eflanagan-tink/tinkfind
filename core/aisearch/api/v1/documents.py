@@ -1,17 +1,17 @@
 """Write path: documents and reindex. Secret site key only.
 
-FOUNDATION STAGE: authentication, rate limiting and request validation are live; every handler
-then answers 501. The ingestion work item replaces the ``raise`` with a call into an ingestion
-service (keep the handlers thin) and returns the declared response model.
+Authentication, scope and rate limits come from the principal dependencies; the handlers are
+thin and delegate to :class:`aisearch.ingestion.IngestionService`.
 """
 
 from __future__ import annotations
 
 from typing import Annotated
+from urllib.parse import quote
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Response
 
-from aisearch.api.deps import BulkPrincipal, SecretPrincipal
+from aisearch.api.deps import BulkPrincipal, SecretPrincipal, ServicesDep
 from aisearch.api.schemas import (
     BulkRequest,
     BulkResult,
@@ -20,7 +20,8 @@ from aisearch.api.schemas import (
     Problem,
     ReindexResult,
 )
-from aisearch.errors import NotImplementedYetError
+from aisearch.errors import ValidationProblem
+from aisearch.ingestion import IngestionService
 from aisearch.models import Document, DocumentType, Locale
 
 router = APIRouter(tags=["Documents"])
@@ -46,9 +47,21 @@ _errors = {code: {"model": Problem} for code in (400, 401, 403, 413, 422, 429, 5
     summary="Add or update one document",
 )
 async def upsert_document(
-    id: DocumentIdPath, document: Document, principal: SecretPrincipal
+    id: DocumentIdPath,
+    document: Document,
+    principal: SecretPrincipal,
+    services: ServicesDep,
+    response: Response,
 ) -> DocumentReceipt:
-    raise NotImplementedYetError("upsertDocument")
+    if document.id != id:
+        raise ValidationProblem(
+            [{"pointer": "/id", "detail": "Must equal the id in the path."}],
+        )
+    result = await IngestionService(services).upsert_document(principal.site, document)
+    if result.created:
+        response.status_code = 201
+        response.headers["Location"] = f"/v1/documents/{quote(document.id, safe='')}"
+    return DocumentReceipt(id=document.id, chunks=result.chunks)
 
 
 @router.delete(
@@ -58,8 +71,10 @@ async def upsert_document(
     responses=_errors,
     summary="Remove one document",
 )
-async def delete_document(id: DocumentIdPath, principal: SecretPrincipal) -> None:
-    raise NotImplementedYetError("deleteDocument")
+async def delete_document(
+    id: DocumentIdPath, principal: SecretPrincipal, services: ServicesDep
+) -> None:
+    await IngestionService(services).delete_document(principal.site, id)
 
 
 @router.delete(
@@ -71,10 +86,13 @@ async def delete_document(id: DocumentIdPath, principal: SecretPrincipal) -> Non
 )
 async def delete_documents(
     principal: SecretPrincipal,
+    services: ServicesDep,
     type: Annotated[DocumentType | None, Query()] = None,
     locale: Annotated[Locale | None, Query()] = None,
 ) -> DeleteResult:
-    raise NotImplementedYetError("deleteDocuments")
+    return await IngestionService(services).delete_documents(
+        principal.site, doc_type=type, locale=locale
+    )
 
 
 @router.post(
@@ -85,8 +103,12 @@ async def delete_documents(
     summary="Batch upsert for a full reindex",
     tags=["Reindex"],
 )
-async def bulk_upsert_documents(body: BulkRequest, principal: BulkPrincipal) -> BulkResult:
-    raise NotImplementedYetError("bulkUpsertDocuments")
+async def bulk_upsert_documents(
+    body: BulkRequest, principal: BulkPrincipal, services: ServicesDep
+) -> BulkResult:
+    return await IngestionService(services).bulk_upsert(
+        principal.site, body.generation, body.documents
+    )
 
 
 @router.post(
@@ -97,5 +119,7 @@ async def bulk_upsert_documents(body: BulkRequest, principal: BulkPrincipal) -> 
     summary="End a full reindex",
     tags=["Reindex"],
 )
-async def complete_reindex(generation: GenerationPath, principal: SecretPrincipal) -> ReindexResult:
-    raise NotImplementedYetError("completeReindex")
+async def complete_reindex(
+    generation: GenerationPath, principal: SecretPrincipal, services: ServicesDep
+) -> ReindexResult:
+    return await IngestionService(services).complete_reindex(principal.site, generation)

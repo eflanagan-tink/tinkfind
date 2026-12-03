@@ -19,6 +19,7 @@ from typing import Literal
 from sqlalchemy.orm import Session
 
 from aisearch.errors import ForbiddenError, UnauthorizedError, ValidationProblem
+from aisearch.models import SiteRef
 from aisearch.tenants.domains import host_allowed, origin_host
 from aisearch.tenants.keys import KeyKind, parse_key
 from aisearch.tenants.service import TenantService
@@ -40,6 +41,11 @@ class Principal:
     @property
     def is_secret(self) -> bool:
         return self.scope == "secret"
+
+    @property
+    def site(self) -> SiteRef:
+        """The site as the index, ingestion and retrieval interfaces address it."""
+        return SiteRef(self.tenant_id, self.slug, self.index_alias, self.locales)
 
     def require_locale(self, locale: str, pointer: str = "/locale") -> None:
         """422 if the site is not configured for ``locale``."""

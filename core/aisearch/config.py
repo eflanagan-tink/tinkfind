@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     elasticsearch_username: str | None = None
     elasticsearch_password: SecretStr | None = None
     index_prefix: str = "aisearch"  # a site's alias is "<prefix>-<tenant slug>"
+    # Requests to Elasticsearch (bulk writes and kNN can be slower than a health probe).
+    elasticsearch_timeout_seconds: float = 30.0
+    # Replicas of a new site index: 0 on a single node (1 would stay yellow), 1 in production.
+    elasticsearch_replicas: int = 0
 
     # Answers are behind a feature flag until the LLM acceptance criteria pass (ADR-0004).
     answers_enabled: bool = True

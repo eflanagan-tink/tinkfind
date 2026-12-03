@@ -46,6 +46,8 @@ _IMPLEMENTATIONS: dict[Kind, dict[str, str | Callable[[Settings], Any]]] = {
     },
     "reranker": {
         "none": lambda _settings: None,  # no reranker: the core keeps the fused order
+        # lexical: term-overlap stand-in for the cross-encoder (ADR-0002 interim stand-ins)
+        "lexical": "aisearch.rerankers.lexical:LexicalReranker",
         "bge-reranker": "aisearch.rerankers.bge:BgeReranker",
     },
     "llm_provider": {

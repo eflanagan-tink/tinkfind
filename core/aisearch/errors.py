@@ -95,3 +95,9 @@ class NotImplementedYetError(AppError):
 
 class UnavailableError(AppError):
     status, slug, title = 503, "unavailable", "Service unavailable"
+
+
+class IndexMismatchError(UnavailableError):
+    """The site's index holds vectors of another embedding model or dimension than the one
+    configured. Never mix models in one index: re-embed into a new index and switch the alias.
+    Reported as a 503 (the client did nothing wrong); the operator reads the log."""

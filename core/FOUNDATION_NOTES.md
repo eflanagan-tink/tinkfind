@@ -85,3 +85,29 @@ API nodes agree.
     rate limiter, tracing, the embedder, reranker, connector and Claude provider modules named in the registry.
 14. **Commit trailer and subject:** the attribution reminder in this session names Claude Sonnet 5.5, so commits end
     with that trailer, not the Opus 5.5 line in the brief. No ticket exists, so subjects have no `T<ticket>:` prefix.
+
+## Ingestion and search work item (Phase 1)
+
+Built: `HashingEmbedder`, cleaning, chunking, `IngestionService`, the complete `ElasticsearchIndexBackend`, `retrieve`,
+the `lexical` reranker, `/v1/search` and the write endpoints. Departures from, and readings of, the documents:
+
+1. **Cursor errors are 422** on `/cursor` (malformed, expired after 10 minutes, or issued for another query, locale or
+   filters). openapi.yaml names no status for them. The cursor is stateless and unsigned (offset, query fingerprint,
+   issue time); pages recompute the ranking at full depth so scores stay stable between pages.
+2. **Empty after cleaning** (body or title) is a 422 on `PUT` and a `rejected` entry in a batch. The contract says an
+   adapter does not send such a page and that it is deleted if it was there; the core only refuses it and does not
+   delete (the adapter owns the delete).
+3. **Duplicate ids in a batch**: the first valid occurrence is written, later ones are rejected.
+4. **Title** is prefixed to the embedded text only; the stored chunk text (and so the snippet) does not carry it. BM25
+   searches the title field with a boost of 2.
+5. **Generation state** lives in `<alias>-generations` (one index per site, not the chunk index) and chunks carry a
+   `written_at` set by the API node's clock; clock skew between nodes shifts the "refreshed" boundary by that much.
+6. **Body limit while reading**: `BodyLimitMiddleware` now also counts bytes for requests without `Content-Length`
+   (the earlier foundation note 11 is superseded).
+7. **kNN returns the nearest chunks whatever their similarity**, so a query with no match still returns hits (BM25 has
+   none). No similarity floor is set: it has to be calibrated on the eval set with the real embedder.
+8. **With a reranker**, `retrieve` returns at most the top 100 fused passages, all reranked.
+9. New settings `ELASTICSEARCH_TIMEOUT_SECONDS` (30) and `ELASTICSEARCH_REPLICAS` (0); `Principal.site` property;
+   `IndexMismatchError` (503) for an index built with another embedding model.
+10. Existing tests that used `501` on the search and write endpoints as "got past authentication" now accept any status
+    other than 401, 403 and 429 (`/v1/answer` stays 501 until the LLM work item).

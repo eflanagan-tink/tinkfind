@@ -106,13 +106,13 @@ async def test_created_tenant_gets_a_key_that_works_and_is_shown_only_once(
 
     # The keys authenticate.
     ok = await client.post("/v1/search", json=SEARCH_BODY, headers=bearer(secret))
-    assert ok.status_code == 501  # past auth
+    assert ok.status_code == 200  # past auth
     from_site = await client.post(
         "/v1/search",
         json=SEARCH_BODY,
         headers={"X-Search-Key": public, "Origin": "https://demo.example.com"},
     )
-    assert from_site.status_code == 501
+    assert from_site.status_code == 200
 
     # Listing shows metadata, never a key.
     listing = await client.get("/admin/tenants", auth=ADMIN)
@@ -138,7 +138,7 @@ async def test_rotate_and_revoke_through_the_admin_api(client: httpx.AsyncClient
     ).status_code == 401
     assert (
         await client.post("/v1/search", json=SEARCH_BODY, headers=bearer(new["key"]))
-    ).status_code == 501
+    ).status_code == 200
 
     revoked = await client.delete(f"/admin/tenants/{slug}/keys/{new['key_id']}", auth=ADMIN)
     assert revoked.status_code == 204
