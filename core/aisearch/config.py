@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from aisearch.errors import ConfigError
@@ -47,6 +47,28 @@ class Settings(BaseSettings):
     reranker: str = "none"
     llm_provider: str = "stub"
     rate_limiter: str = "memory"
+
+    # The bge-m3 embedder (EMBEDDER=bge-m3; needs the `ml` extra, see README). Ignored by others.
+    # The Hugging Face id and revision are pinned: the weights are a .bin (pickle) file, so what
+    # runs should be the commit that was approved, not a moving "main". Empty: the repo's head.
+    embedder_model: str = "BAAI/bge-m3"
+    embedder_model_revision: str | None = "5617a9f61b028005a4858fdac845db406aefb181"
+    # A local directory with the model (a mirror, the way production loads it): wins over the id
+    # and never touches the network.
+    embedder_model_path: Path | None = None
+    # Hugging Face cache directory. Unset: HF_HOME (or ~/.cache/huggingface), outside the repo.
+    embedder_cache_dir: Path | None = None
+    # Never reach the Hub: the model must already be in the cache (like HF_HUB_OFFLINE=1).
+    embedder_offline: bool = False
+    # Tokens per chunk (longer text is cut), per query, and chunks per forward pass.
+    embedder_max_seq_length: int = Field(default=512, ge=8, le=8192)
+    embedder_query_max_seq_length: int = Field(default=128, ge=8, le=8192)
+    embedder_batch_size: int = Field(default=16, ge=1, le=256)
+    # PyTorch intra-op threads. Unset: PyTorch's default, one per CPU.
+    embedder_threads: int | None = Field(default=None, ge=1)
+    # Load the model when the app starts (a bad path or a missing extra then stops the start,
+    # and the first request does not pay for the load). False: load on first use.
+    embedder_preload: bool = True
 
     # Sitemap crawler (the crawl CLI's options override these). Unset: the crawler's own default
     # (aisearch.connectors.sitemap.CrawlConfig and fetch.FetchConfig), which is not repeated here.

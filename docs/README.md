@@ -29,7 +29,7 @@ These numbers appear in more than one document. Each is a proposal, not a decisi
 | Per-tenant limits | search 300 req/min, answer 60 req/min | governance section 4, hosting section 4.1 |
 | Per-visitor limits | search 30 req/min, answer 6 req/min, 100 answers/day | governance section 4 |
 | Bulk upsert | 500 documents per batch, 16 MiB body, `body` up to 200,000 characters; 10 batches/min per tenant | openapi.yaml, document-schema.md, governance section 4 |
-| Embeddings | bge-m3 target, 1,024 dimensions, confirmed on the eval set once the download is approved; interim stand-in embedder at 1,024 dimensions | ADR-0002, hosting sections 4 and 12 |
+| Embeddings | bge-m3, 1,024 dimensions, on CPU locally (`EMBEDDER=bge-m3`); still to be confirmed on the eval set against multilingual-e5-large; the hashing stand-in remains selectable | ADR-0002, hosting sections 4 and 12 |
 | LLM cost | Opus 5.5 at $4 per million input and $20 per million output tokens; about $0.034 per answer at the token caps | governance section 3, targets.md, ADR-0004 |
 | Answer latency (p95) | 3 s first token, 12 s complete; LLM wait timeouts above these (5 s, 20 s) | targets.md, governance section 5 |
 | Retention | query log 90 days, aggregates 13 months, raw VIA Rail log export (only if logs become available) destroyed at sign-off | governance section 8, eval/README.md |
@@ -46,6 +46,7 @@ Decisions of the project owner, 2026-12-03. The ADR statuses stay `Proposed` unt
 | 2026-12-03 | LLM: exchangeable provider interface. Interim provider is Claude through the Anthropic API (`anthropic` SDK, default `claude-opus-5-5`, configurable per site, streaming, `output_config.effort` `low`). The in-house LLM is a second implementation once accessible; switching is configuration. Dev and QA on public content may send redacted queries and excerpts outside Canada. | ADR-0004, governance 7 |
 | 2026-12-03 | Cost assumption: Opus 5.5 at $4 per million input and $20 per million output tokens. | governance 3, targets.md |
 | 2026-12-03 | Embeddings (interim): no model download yet. Development uses a feature-hashing stand-in embedder (1,024 dimensions) and a no-op or lexical stand-in reranker. bge-m3 and bge-reranker-v2-m3 stay the targets, adopted when the owner approves the download. Stand-in results are not representative. | ADR-0002, hosting 12 |
+| 2026-12-04 | Embeddings: the owner approved CPU-only PyTorch (PyTorch's index), the Hugging Face model BAAI/bge-m3 and `transformers` for local development. `EMBEDDER=bge-m3` runs the real embedder on CPU; the reranker stays the lexical stand-in (bge-reranker-v2-m3 is not approved). Switching an existing site is `index reembed` then `index switch-alias`. | ADR-0002, hosting 12, core/README.md |
 | 2026-12-03 | Local development stack: only Elasticsearch in Docker, the core in a Python virtualenv, tenants and API keys in SQLite (MariaDB when hosted), in-memory rate limits (Redis when hosted). | hosting 12 |
 | 2026-12-03 | Refusal rows: synthetic, written from the local instance's content (follows from the VIA Rail decision). | eval/README.md |
 
@@ -57,7 +58,7 @@ Collected from the open points and `TBD`s of all documents, deduplicated, after 
 
 1. Name a second `admin` role holder, and a third as recommended. This ends the one-admin deviation (governance 2, 11).
 2. Approve ADR-0001 to ADR-0004. ADR-0004's in-house section first needs the in-house LLM facts (see Team).
-3. Approve the model download for bge-m3 and bge-reranker-v2-m3, so the stand-ins can be replaced (ADR-0002).
+3. Approve the model download for bge-reranker-v2-m3, so the lexical reranker stand-in can be replaced. bge-m3 is approved for local development (2026-12-04); hosted use needs the weights as an Artifactory artifact (ADR-0002, hosting 4.4).
 4. Privacy sign-off for production use of Claude (queries and excerpts processed outside Canada) for a client, or choose the in-house LLM or answers off for production (ADR-0004, governance 7).
 5. Confirm the core's supporting stores for hosted environments: Redis and MariaDB (or a secured Elasticsearch system index). Local development is decided (hosting 4.2, 11, 12).
 6. Decide where embedding and rerank models run once downloads are approved: in-process or a separate inference service, and whether the reranker ships (ADR-0001, ADR-0002, hosting 4.4).
@@ -106,7 +107,7 @@ Collected from the open points and `TBD`s of all documents, deduplicated, after 
 2. Fix the latency measurement point and load profile (targets.md).
 3. Find out the in-house LLM facts once it is accessible: endpoint and API shape, auth, context window, streaming, hosting location and operator, throughput, latency, FR and EN quality, cost model, structured output, version policy, retention (ADR-0004, hosting 5).
 4. Daily token budget per tenant, and the in-house rate per token (governance 3, 4). The Claude rate is known.
-5. Confirm the embedding model on the eval set after the download is approved and real models replace the stand-in; amend ADR-0002 if multilingual-e5-large wins (ADR-0002).
+5. Confirm the embedding model on the eval set now that bge-m3 runs locally (multilingual-e5-large is not approved yet); amend ADR-0002 if multilingual-e5-large wins (ADR-0002).
 6. Whether a name-entity model joins the PII detector (governance 6).
 7. Alert baseline and floor, drift-check threshold (governance 9, 10).
 8. Handoff clients who self-host: packaged QA build, not a pipeline promotion (hosting 7.2).
@@ -120,7 +121,7 @@ Built on `master`: core service (`core/`), Claude provider behind the LLM interf
 Phase 1 exit is **not** met yet:
 
 - No eval run on real content: the eval set needs 50+ FR/EN queries written from the owner's local VIA Rail instance.
-- Stand-in embedder and reranker until the owner approves the bge-m3 / bge-reranker-v2-m3 downloads; relevance numbers are not representative, and kNN has no similarity floor yet.
+- The reranker is still the lexical stand-in (bge-reranker-v2-m3 is not approved), and the eval set has not been run with bge-m3 yet; relevance numbers from the stand-in are not representative, and kNN has no similarity floor yet.
 - No paid Claude run yet (`ANTHROPIC_API_KEY` not set); answer quality, latency and cost are unmeasured.
 - Widget not checked in a real browser or with a screen reader (WCAG 2.2 AA); dashboard and alert rules not loaded into Grafana/Prometheus (`promtool check rules`).
 - Security review of prompt injection and unsafe widget output (Phase 1 exit criterion) not done.

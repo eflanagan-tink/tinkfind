@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -17,18 +18,24 @@ from typing import Annotated
 
 import typer
 
+from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
 from aisearch.config import Settings, load_settings
 from aisearch.db import create_tables, make_engine, make_session_factory, session_scope, utcnow
 from aisearch.errors import AppError, ConfigError
-from aisearch.models import SUPPORTED_LOCALES
+from aisearch.models import SUPPORTED_LOCALES, SiteRef
 from aisearch.tenants.models import Tenant
 from aisearch.tenants.service import IssuedKey, TenantService
 
 app = typer.Typer(help="Manage AI Search tenants and API keys.", no_args_is_help=True)
 tenant_app = typer.Typer(help="Tenants (one per site).", no_args_is_help=True)
 key_app = typer.Typer(help="API keys.", no_args_is_help=True)
+index_app = typer.Typer(
+    help="Move a site's index to another embedding model (see 'reembed' and 'switch-alias').",
+    no_args_is_help=True,
+)
 app.add_typer(tenant_app, name="tenant")
 app.add_typer(key_app, name="key")
+app.add_typer(index_app, name="index")
 
 KeyKindOption = Annotated[str, typer.Argument(help="secret or public")]
 
@@ -175,6 +182,118 @@ def key_revoke(ref: str, key_id: str) -> None:
     with _service() as service:
         service.revoke_key(ref, key_id)
         typer.echo(f"Revoked {key_id}.")
+
+
+def _index_site(ref: str) -> tuple[Settings, SiteRef, ElasticsearchIndexBackend]:
+    """The site and the Elasticsearch backend an ``index`` command works on."""
+    from aisearch import registry
+
+    with _service() as service:
+        settings = load_settings()
+        tenant = service.get_tenant(ref)
+        site = SiteRef(
+            tenant.id, tenant.slug, f"{settings.index_prefix}-{tenant.slug}", tuple(tenant.locales)
+        )
+        backend = registry.create_index_backend(settings)
+    if not isinstance(backend, ElasticsearchIndexBackend):
+        raise _fail("The index commands need INDEX_BACKEND=elasticsearch.", 2)
+    return settings, site, backend
+
+
+@index_app.command("reembed")
+def index_reembed(
+    site: Annotated[str, typer.Argument(help="Site id or slug")],
+    batch_size: Annotated[int, typer.Option(min=1, max=500, help="Chunks read per step")] = 64,
+) -> None:
+    """Re-embed a site with the configured EMBEDDER into a new index (the alias is not touched).
+
+    Creates <alias>-v1-<model_version> beside the live index, then reads every chunk of the live
+    index, embeds it with EMBEDDER and writes it to the new index. The site keeps answering from
+    the old index. Run it as often as needed (a repeat replaces), then 'index switch-alias'.
+    """
+    from aisearch import registry
+    from aisearch.logconfig import configure_logging
+    from aisearch.reembed import ReindexError, reembed_site
+
+    configure_logging(os.environ.get("LOG_LEVEL", "WARNING"))
+    settings, site_ref, backend = _index_site(site)
+
+    async def main() -> None:
+        embedder = registry.create_embedder(settings)
+        last = time.monotonic()
+
+        def progress(chunks: int) -> None:
+            nonlocal last
+            if time.monotonic() - last >= 10:
+                last = time.monotonic()
+                typer.echo(f"  {chunks} chunks")
+
+        try:
+            await embedder.warmup()
+            result = await reembed_site(
+                backend, embedder, site_ref, batch_size=batch_size, progress=progress
+            )
+        except ReindexError as exc:
+            raise _fail(str(exc)) from exc
+        except (AppError, ConfigError) as exc:
+            raise _fail(getattr(exc, "detail", None) or str(exc)) from exc
+        finally:
+            await embedder.aclose()
+            await backend.aclose()
+        typer.echo(
+            f"{result.chunks} chunks of {result.source_index} embedded with "
+            f"{result.model_version} into {result.target_index}."
+        )
+        typer.echo(
+            "Next: stop writes, set EMBEDDER on every API node, then "
+            f"'index switch-alias {site}' and restart the nodes."
+        )
+
+    asyncio.run(main())
+
+
+@index_app.command("switch-alias")
+def index_switch_alias(
+    site: Annotated[str, typer.Argument(help="Site id or slug")],
+    model_version: Annotated[
+        str | None,
+        typer.Option(help="Index to switch to, by model version. Default: the EMBEDDER's"),
+    ] = None,
+    force: Annotated[
+        bool, typer.Option(help="Switch even if the new index holds fewer chunks than the live one")
+    ] = False,
+) -> None:
+    """Point a site's alias at its index of another embedding model (atomic).
+
+    Forward: after 'index reembed'. Back: --model-version of the old index (it is kept). Stop
+    writes first and restart every API node with the matching EMBEDDER, or a node that still runs
+    the old one will keep writing its vectors into the new index.
+    """
+    from aisearch import registry
+    from aisearch.reembed import ReindexError, switch_site
+
+    settings, site_ref, backend = _index_site(site)
+
+    async def main() -> None:
+        version = model_version
+        if version is None:
+            embedder = registry.create_embedder(settings)  # not loaded: only its version is read
+            version = embedder.model_version
+            await embedder.aclose()
+        try:
+            result = await switch_site(backend, site_ref, version, force=force)
+        except ReindexError as exc:
+            raise _fail(str(exc)) from exc
+        except (AppError, ConfigError) as exc:
+            raise _fail(getattr(exc, "detail", None) or str(exc)) from exc
+        finally:
+            await backend.aclose()
+        typer.echo(
+            f"{site_ref.index_alias} now points at {result.index} ({result.chunks} chunks); "
+            f"it pointed at {', '.join(result.previous_indexes)}, which is kept."
+        )
+
+    asyncio.run(main())
 
 
 DEFAULT_KEY_ENV = "AISEARCH_SITE_KEY"

@@ -26,6 +26,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The real embedder (EMBEDDER=bge-m3). Kept out of the base install: PyTorch is ~200 MB even
+# CPU-only. Install it from requirements-ml.txt (hashed, CPU wheel from PyTorch's own index, see
+# README), not with `pip install .[ml]`, which would look for the "+cpu" build on PyPI.
+ml = [
+  "torch==2.15.0+cpu",  # CPU-only build from https://download.pytorch.org/whl/cpu
+  "transformers==5.26.0",  # tokenizer and XLM-RoBERTa model; no sentence-transformers needed
+]
 dev = [
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
@@ -49,6 +56,7 @@ markers = [
   "live: calls the real Anthropic API (paid); skipped unless ANTHROPIC_API_KEY is set",
   "live_cli: calls the real Claude Code CLI (the owner's plan); skipped unless AISEARCH_LIVE_CLAUDE_CODE=1",
   "integration: needs the local Elasticsearch (skipped when it is not reachable)",
+  "model: loads the real bge-m3 model (needs the ml extra and the model in the Hugging Face cache)",
 ]
 
 [tool.ruff]

@@ -7,20 +7,27 @@ throwaway index prefix (``zz-test-<random>``) and deletes its indexes afterwards
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 import httpx
 import pytest
+from typer.testing import CliRunner, Result
 
-from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
+from aisearch import registry
+from aisearch.backends.elasticsearch import ElasticsearchIndexBackend, index_name
+from aisearch.cli import app as cli_app
 from aisearch.config import Settings
 from aisearch.embedders.hashing import HashingEmbedder, embed_text
 from aisearch.errors import IndexMismatchError
+from aisearch.ingestion.chunking import embedding_text
 from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, IndexSpec
 from aisearch.models import Chunk, RetrievalQuery, SiteRef
+from aisearch.reembed import ReindexError, reembed_site, switch_site
 from tests.conftest import TenantKeys, bearer, services_of
 
 pytestmark = pytest.mark.integration
@@ -363,3 +370,193 @@ async def test_put_then_search_end_to_end(
         "/v1/search", json={"query": "changer mon billet", "locale": "fr"}, headers=headers
     )
     assert "123:fr" not in {h["id"] for h in again.json()["hits"]}
+
+
+# --- a model change: re-embed into a new index, then switch the alias ---
+
+
+class AltEmbedder(HashingEmbedder):
+    """Another "model" of the same shape: its own version and vectors (as bge-m3 is to hashing)."""
+
+    name = "alt"
+    model_version = "alt-test-v1"
+
+    async def embed(
+        self, texts: Sequence[str], *, kind: Literal["document", "query"] = "document"
+    ) -> list[list[float]]:
+        return await super().embed([f"alt {text}" for text in texts], kind=kind)
+
+
+ALT = AltEmbedder()
+ALT_SPEC = IndexSpec(ALT.dimensions, ALT.model_version)
+
+
+async def seed(backend: ElasticsearchIndexBackend, site: SiteRef) -> str:
+    """Three chunks in two documents, on the hashing model. Returns the live index name."""
+    first = chunks(
+        "1:fr",
+        ["Vous pouvez changer votre billet", "Les bagages sont limités"],
+        title="Billets",
+        taxonomy={"topic": ["tickets"]},
+    )
+    await backend.upsert_document(site, "1:fr", first)
+    await backend.upsert_document(site, "2:en", chunks("2:en", ["You can change your ticket"]))
+    await backend.refresh(site)
+    return index_name(site.index_alias, SPEC.embedding_model_version)
+
+
+async def test_ensure_index_never_builds_a_second_index_for_a_site_that_has_one(
+    backend: ElasticsearchIndexBackend, site: SiteRef
+) -> None:
+    """The documented limit: with the alias in place, another model is refused, not created."""
+    live = index_name(site.index_alias, SPEC.embedding_model_version)
+    backend._ensured.clear()
+    with pytest.raises(IndexMismatchError):
+        await backend.ensure_index(site, ALT_SPEC)
+    assert await backend.alias_indexes(site) == [live]
+    alt_index = index_name(site.index_alias, ALT.model_version)
+    assert await backend.index_model_version(alt_index) is None
+
+
+async def test_reembed_copies_every_chunk_with_new_vectors_and_leaves_the_live_index(
+    backend: ElasticsearchIndexBackend, site: SiteRef
+) -> None:
+    live = await seed(backend, site)
+    result = await reembed_site(backend, ALT, site, batch_size=2)  # 2 steps: exercises paging
+
+    target = index_name(site.index_alias, ALT.model_version)
+    assert (result.source_index, result.target_index, result.chunks) == (live, target, 3)
+    assert await backend.alias_indexes(site) == [live]  # still the old one behind the alias
+    assert await backend.chunk_count(target) == await backend.chunk_count(live) == 3
+    assert await backend.index_model_version(target) == ALT.model_version
+    # The search through the alias is untouched.
+    assert set((await search_ids(backend, site, RetrievalQuery("billet", "fr", 5)))[0]) == {"1:fr"}
+
+    # The copy: the nearest chunk to the alt vector of chunk 0 is chunk 0, with a cosine of 1.
+    [vector] = await ALT.embed([embedding_text("Billets", "Vous pouvez changer votre billet")])
+    response = await backend._client.post(
+        f"/{target}/_search",
+        json={"knn": {"field": "vector", "query_vector": vector, "k": 1, "num_candidates": 10}},
+    )
+    best = response.json()["hits"]["hits"][0]
+    assert best["_id"] == "1:fr#0"
+    assert best["_score"] == pytest.approx(1.0, abs=1e-3)
+    assert best["_source"]["model_version"] == ALT.model_version
+    assert best["_source"]["taxonomy"] == {"topic": ["tickets"]}
+    # and the analysed copy for BM25 was rebuilt, not lost (the live source excludes it)
+    keyword = await backend._client.post(
+        f"/{target}/_search", json={"query": {"match": {"text_fr": "billet"}}}
+    )
+    assert [h["_id"] for h in keyword.json()["hits"]["hits"]] == ["1:fr#0"]
+
+
+async def test_switching_moves_the_alias_atomically_and_can_go_back(
+    backend: ElasticsearchIndexBackend, site: SiteRef
+) -> None:
+    live = await seed(backend, site)
+    await reembed_site(backend, ALT, site)
+    target = index_name(site.index_alias, ALT.model_version)
+
+    switched = await switch_site(backend, site, ALT.model_version)
+    assert (switched.previous_indexes, switched.index, switched.chunks) == ([live], target, 3)
+    assert await backend.alias_indexes(site) == [target]
+    # ensure_index now agrees with the new model and refuses the old one
+    await backend.ensure_index(site, ALT_SPEC)
+    with pytest.raises(IndexMismatchError):
+        await backend.ensure_index(site, SPEC)
+    # search through the alias, with vectors of the new model
+    [vector] = await ALT.embed([embedding_text("Billets", "Vous pouvez changer votre billet")])
+    query = RetrievalQuery("billet", "fr", 5)
+    found = await backend.knn_search(site, vector, query)
+    assert found[0].chunk_id == "1:fr#0"
+    assert {p.document_id for p in await backend.bm25_search(site, query)} == {"1:fr"}
+
+    back = await switch_site(backend, site, SPEC.embedding_model_version)
+    assert (back.previous_indexes, back.index) == ([target], live)  # the old index was kept
+    assert await backend.alias_indexes(site) == [live]
+
+
+async def test_reembedding_twice_replaces_and_never_duplicates(
+    backend: ElasticsearchIndexBackend, site: SiteRef
+) -> None:
+    await seed(backend, site)
+    first = await reembed_site(backend, ALT, site)
+    second = await reembed_site(backend, ALT, site)
+    assert first.chunks == second.chunks == 3
+    assert await backend.chunk_count(second.target_index) == 3
+
+
+async def test_a_switch_is_refused_without_the_new_index_or_with_an_unfinished_copy(
+    backend: ElasticsearchIndexBackend, site: SiteRef
+) -> None:
+    live = await seed(backend, site)
+    with pytest.raises(ReindexError, match="no index"):
+        await switch_site(backend, site, ALT.model_version)
+
+    await reembed_site(backend, ALT, site)
+    added = chunks("3:fr", ["Un document ajouté après la copie"])
+    await backend.upsert_document(site, "3:fr", added)
+    with pytest.raises(ReindexError, match="unfinished"):
+        await switch_site(backend, site, ALT.model_version)
+    assert await backend.alias_indexes(site) == [live]
+    forced = await switch_site(backend, site, ALT.model_version, force=True)
+    assert forced.index == index_name(site.index_alias, ALT.model_version)
+
+
+async def test_reembed_refuses_the_model_already_live_and_a_site_without_an_index(
+    backend: ElasticsearchIndexBackend, site: SiteRef, prefix: str
+) -> None:
+    with pytest.raises(ReindexError, match="already uses"):
+        await reembed_site(backend, HashingEmbedder(), site)
+    nobody = SiteRef("t", "nobody", f"{prefix}-nobody", ("fr",))
+    with pytest.raises(ReindexError, match="no index"):
+        await reembed_site(backend, ALT, nobody)
+
+
+async def test_the_cli_reembeds_and_switches(
+    backend: ElasticsearchIndexBackend,
+    site: SiteRef,
+    prefix: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry.EMBEDDERS["alt"] = lambda _settings: ALT
+    environment = {
+        "DATABASE_URL": f"sqlite:///{tmp_path}/tenants.db",
+        "INDEX_PREFIX": prefix,
+        "INDEX_BACKEND": "elasticsearch",
+        "EMBEDDER": "alt",
+        "LOG_LEVEL": "WARNING",
+    }
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    runner = CliRunner()
+
+    def run(*args: str) -> Result:
+        # The CLI runs its own event loop, so it runs in a thread, away from the test's.
+        return runner.invoke(cli_app, list(args))
+
+    created = await asyncio.to_thread(run, "tenant", "create", "Backend", "--slug", "bk")
+    assert created.exit_code == 0, created.output
+    live = await seed(backend, site)
+    target = index_name(site.index_alias, ALT.model_version)
+
+    copied = await asyncio.to_thread(run, "index", "reembed", "bk")
+    assert copied.exit_code == 0, copied.output
+    assert f"3 chunks of {live} embedded with {ALT.model_version} into {target}" in copied.output
+    assert await backend.alias_indexes(site) == [live]
+
+    switched = await asyncio.to_thread(run, "index", "switch-alias", "bk")
+    assert switched.exit_code == 0, switched.output
+    assert f"now points at {target} (3 chunks)" in switched.output
+    assert await backend.alias_indexes(site) == [target]
+
+    again = await asyncio.to_thread(run, "index", "reembed", "bk")
+    assert again.exit_code == 1 and "already uses" in again.output
+    unknown = await asyncio.to_thread(run, "index", "reembed", "nosuch")
+    assert unknown.exit_code == 1 and "No site" in unknown.output
+
+    old = SPEC.embedding_model_version
+    back = await asyncio.to_thread(run, "index", "switch-alias", "bk", "--model-version", old)
+    assert back.exit_code == 0, back.output
+    assert await backend.alias_indexes(site) == [live]

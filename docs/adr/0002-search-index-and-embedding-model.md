@@ -36,14 +36,14 @@ The final pick is confirmed by **recall@5 per language on the Phase 0 eval set**
 
 **Reranker.** A self-hosted cross-encoder (for example bge-reranker-v2-m3), also gated on the eval set: it ships only if the gain in recall@5 or ranking quality justifies its latency (p95 budget set in Phase 0).
 
-**Interim stand-ins (development).** Decided by the project owner, 2026-12-03. Model downloads are not approved yet, so development runs behind the same interfaces on stand-ins that need no download:
+**Interim stand-ins (development).** Decided by the project owner, 2026-12-03; updated 2026-12-04. Development runs behind the same interfaces: **bge-m3 on CPU locally** (the owner approved CPU-only PyTorch, `transformers` and the BAAI/bge-m3 download on 2026-12-04; `EMBEDDER=bge-m3`, dense vectors, 1,024 dimensions), and a **reranker that is still the lexical stand-in**, because the bge-reranker-v2-m3 download is not approved. The hashing embedder stays selectable for tests and quick runs without the model:
 
-| Interface | Interim implementation | Target, once the owner approves the download |
+| Interface | Interim implementation (local development) | Target |
 | --- | --- | --- |
-| Embedder | Deterministic feature-hashing of word and character n-grams into 1,024 dimensions | bge-m3 |
-| Reranker | No-op, or a lexical stand-in | bge-reranker-v2-m3 |
+| Embedder | bge-m3 on CPU locally (`bge-m3-dense-v1`); the deterministic feature-hashing of word and character n-grams into 1,024 dimensions remains for tests | bge-m3 on hosted environments, weights from Artifactory |
+| Reranker | No-op, or the lexical stand-in (reranker still a stand-in) | bge-reranker-v2-m3, once the owner approves the download |
 
-The dimension matches the target, so the index mapping does not change at the swap, but the vectors are not comparable: switching is a re-embed into a new index and an alias switch (the model-change process above). Eval results with the stand-ins are not representative and cannot confirm or reject bge-m3 versus multilingual-e5-large; that comparison waits for the real models.
+The dimension is the same, so the index mapping does not change at the swap, but the vectors are not comparable: switching an existing site is a re-embed into a new index and an alias switch (the model-change process above), now two CLI commands (`index reembed`, `index switch-alias`; the backend's `ensure_index` only verifies the model and refuses a mismatch, it never builds the second index itself). On this development machine (6 CPUs, no GPU) a query embeds in about 0.1 s (p50 81 to 96 ms, p95 160 to 256 ms) but a chunk takes about a second (roughly 0.6 to 1.2 chunks/s), which is the stronger argument for a GPU for ingestion and re-embedding (hosting.md sections 4.4 and 12.1). Eval results with the lexical reranker are not representative of the final pipeline, and the bge-m3 versus multilingual-e5-large comparison on the eval set is still to run (multilingual-e5-large is not approved for download).
 
 **Data residency.** Index, embedding and rerank models all run on Tink hosting (or, in development, locally). No content or queries go to third-party embedding or rerank APIs. The LLM is a separate matter, see ADR-0004.
 

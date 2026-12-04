@@ -43,8 +43,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings.is_local:
         create_tables(services.engine)  # elsewhere: `python -m aisearch.cli init-db`
 
+    # Build the embedder now: a missing `ml` extra or a bad model setting stops the start.
+    embedder = services.embedder
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if settings.embedder_preload:
+            await embedder.warmup()  # raises (and the app does not start) if the model is unusable
         log.info(
             "startup",
             app_env=settings.app_env,
@@ -52,6 +57,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             index_backend=services.index.name,
             llm_provider=services.llm.name,
             llm_model=services.llm.model,
+            embedder=embedder.name,
+            embedding_model_version=embedder.model_version,
             rate_limiter=services.limiter.name,
         )
         yield
