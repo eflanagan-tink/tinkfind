@@ -30,13 +30,12 @@ import anthropic
 from aisearch.config import Settings
 from aisearch.interfaces import (
     LLMError,
-    LLMOutputRejectedError,
     LLMProvider,
     LLMTimeoutError,
     LLMUnavailableError,
 )
 from aisearch.llm.prompt import PROMPT_VERSION, SYSTEM_PROMPT, render_user_message
-from aisearch.llm.protocol import AnswerStreamParser
+from aisearch.llm.protocol import AnswerStreamParser, finish_stream, usage_event
 from aisearch.logconfig import get_logger
 from aisearch.models import AnswerEvent, AnswerInput, AnswerUsageEvent, DependencyStatus
 
@@ -133,19 +132,8 @@ class ClaudeProvider(LLMProvider):
             if stop_reason == "refusal":
                 category = getattr(getattr(final, "stop_details", None), "category", None)
                 log.warning("llm_refusal", model=model, category=category)
-                yield usage
-                raise LLMOutputRejectedError("The model declined the request.")
-            if stop_reason == "max_tokens":
-                yield usage
-                raise LLMOutputRejectedError("The answer was cut off at the output cap.")
-            try:
-                tail = parser.finish()
-            except LLMOutputRejectedError:
-                yield usage
-                raise
-            for event in tail:
+            for event in finish_stream(parser, usage, stop_reason):
                 yield event
-            yield usage
         except LLMError:
             raise
         except anthropic.APITimeoutError as exc:
@@ -163,11 +151,11 @@ def _usage(message: Any) -> AnswerUsageEvent:
     fresh = getattr(usage, "input_tokens", 0) or 0
     cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
     cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
-    return AnswerUsageEvent(
-        tokens_in=fresh + cache_read + cache_write,
-        tokens_out=getattr(usage, "output_tokens", 0) or 0,
-        cache_read_tokens=cache_read,
-        cache_write_tokens=cache_write,
+    return usage_event(
+        fresh=fresh,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        output=getattr(usage, "output_tokens", 0) or 0,
     )
 
 

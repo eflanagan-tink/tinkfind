@@ -2,7 +2,8 @@
 
 The owner has no Anthropic Console account or API key, so ``LLM_PROVIDER=claude-code`` answers
 through ``claude -p`` and the owner's own Claude Code login (a personal plan). Because of that it is
-refused anywhere but ``APP_ENV=local`` (:func:`aisearch.config.require_local_for_claude_code`).
+refused anywhere but ``APP_ENV=local`` (``local_only``;
+:func:`aisearch.config.require_local_provider`).
 
 The prompt and the output protocol are exactly the API provider's: the versioned system prompt and
 the escaped user message of :mod:`aisearch.llm.prompt`, and the text deltas of the CLI's
@@ -63,16 +64,15 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
-from aisearch.config import Settings, require_local_for_claude_code
+from aisearch.config import Settings
 from aisearch.errors import ConfigError
 from aisearch.interfaces import (
-    LLMOutputRejectedError,
     LLMProvider,
     LLMTimeoutError,
     LLMUnavailableError,
 )
 from aisearch.llm.prompt import PROMPT_VERSION, SYSTEM_PROMPT, render_user_message
-from aisearch.llm.protocol import AnswerStreamParser
+from aisearch.llm.protocol import AnswerStreamParser, finish_stream, usage_event
 from aisearch.logconfig import get_logger
 from aisearch.models import AnswerEvent, AnswerInput, AnswerUsageEvent, DependencyStatus
 
@@ -142,9 +142,9 @@ class ClaudeCodeProvider(LLMProvider):
     name = "claude-code"
     prompt_version = PROMPT_VERSION
     bills_per_token = False
+    local_only = True
 
     def __init__(self, settings: Settings) -> None:
-        require_local_for_claude_code(settings)
         self.model = settings.llm_model
         self.first_token_timeout_seconds = settings.llm_claude_code_first_token_timeout_seconds
         self.total_timeout_seconds = settings.llm_claude_code_total_timeout_seconds
@@ -152,23 +152,29 @@ class ClaudeCodeProvider(LLMProvider):
         self._effort = settings.llm_effort
         self._max_input_tokens = settings.llm_max_input_tokens
         self._max_passages = settings.llm_max_passages
-        if not _SAFE_MODEL.match(self.model):
-            raise ConfigError(f"LLM_MODEL {self.model!r} is not a valid model name.")
+        self._resolved_path: str | None = None
+        _check_model(
+            self.model, ConfigError, f"LLM_MODEL {self.model!r} is not a valid model name."
+        )
 
     @classmethod
     def from_settings(cls, settings: Settings) -> ClaudeCodeProvider:
         return cls(settings)
 
+    @property
     def _executable(self) -> str | None:
-        return shutil.which(self._path)
+        """The CLI's full path, looked up on first use and kept (a miss is looked up again)."""
+        if self._resolved_path is None:
+            self._resolved_path = shutil.which(self._path)
+        return self._resolved_path
 
     def available(self) -> bool:
-        return self._executable() is not None
+        return self._executable is not None
 
     async def health(self) -> DependencyStatus:
         """The CLI is on PATH and ``claude --version`` runs. No model call, no tokens."""
         started = time.perf_counter()
-        executable = self._executable()
+        executable = self._executable
         if executable is None:
             return DependencyStatus(status="down")
         proc: asyncio.subprocess.Process | None = None
@@ -197,11 +203,12 @@ class ClaudeCodeProvider(LLMProvider):
         )
 
     async def stream_answer(self, request: AnswerInput) -> AsyncIterator[AnswerEvent]:
-        executable = self._executable()
+        executable = self._executable
         if executable is None:
             raise LLMUnavailableError("The Claude Code CLI was not found.")
         model = request.model or self.model
-        _check_model(model)
+        # The model is argv: a value starting with "-" would be read as a flag.
+        _check_model(model, LLMUnavailableError, "The model name is not valid.")
         rendered = render_user_message(
             request.query,
             request.locale,
@@ -254,8 +261,6 @@ class ClaudeCodeProvider(LLMProvider):
                 if not line:
                     break
                 text = state.handle(line)
-                if state.first_token_at is None and state.text_seen:
-                    state.first_token_at = time.perf_counter()
                 if text:
                     for event in parser.feed(text):
                         yield event
@@ -287,24 +292,10 @@ class ClaudeCodeProvider(LLMProvider):
             if state.failed(proc.returncode):
                 yield usage
                 raise LLMUnavailableError("The Claude Code CLI reported an error.")
-            if state.stop_reason == "refusal":
-                yield usage
-                raise LLMOutputRejectedError("The model declined the request.")
-            if state.stop_reason == "max_tokens":
-                yield usage
-                raise LLMOutputRejectedError("The answer was cut off at the output cap.")
-            if not state.text_seen and state.fallback_text:
-                # Partial messages were not streamed: use the complete message.
-                for event in parser.feed(state.fallback_text):
-                    yield event
-            try:
-                tail = parser.finish()
-            except LLMOutputRejectedError:
-                yield usage
-                raise
-            for event in tail:
+            # Partial messages not streamed: the complete message is the fallback.
+            fallback = "" if state.text_seen else state.fallback_text
+            for event in finish_stream(parser, usage, state.stop_reason, fallback_text=fallback):
                 yield event
-            yield usage
         finally:
             if proc is not None:
                 await _terminate(proc)
@@ -343,7 +334,9 @@ class _StreamState:
             if event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
                 text = delta.get("text")
                 if isinstance(text, str) and text:
-                    self.text_seen = True
+                    if not self.text_seen:
+                        self.text_seen = True
+                        self.first_token_at = time.perf_counter()
                     return text
             elif event.get("type") == "message_delta" and delta.get("stop_reason"):
                 self.stop_reason = str(delta["stop_reason"])
@@ -376,11 +369,11 @@ def _usage(result: dict[str, Any] | None) -> AnswerUsageEvent:
     fresh = usage.get("input_tokens") or 0
     cache_read = usage.get("cache_read_input_tokens") or 0
     cache_write = usage.get("cache_creation_input_tokens") or 0
-    return AnswerUsageEvent(
-        tokens_in=fresh + cache_read + cache_write,
-        tokens_out=usage.get("output_tokens") or 0,
-        cache_read_tokens=cache_read,
-        cache_write_tokens=cache_write,
+    return usage_event(
+        fresh=fresh,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        output=usage.get("output_tokens") or 0,
     )
 
 
@@ -388,10 +381,10 @@ def _ms(start: float, end: float | None) -> int | None:
     return None if end is None else round((end - start) * 1000)
 
 
-def _check_model(model: str) -> None:
-    # The model is argv: a value starting with "-" would be read as a flag.
+def _check_model(model: str, error: type[Exception], message: str) -> None:
+    """The one model-name check: the configured model at start-up, the per-site one per call."""
     if not _SAFE_MODEL.match(model):
-        raise LLMUnavailableError("The model name is not valid.")
+        raise error(message)
 
 
 async def _write_stdin(stream: asyncio.StreamWriter, data: bytes) -> None:

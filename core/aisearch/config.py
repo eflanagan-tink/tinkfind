@@ -18,10 +18,6 @@ AppEnv = Literal["local", "int", "qa", "pp", "prod"]
 
 DEFAULT_ADMIN_PASSWORD = "admin"  # noqa: S105 - the documented local-only default
 
-# The LLM provider that answers through the owner's local Claude Code login (see
-# aisearch.llm.claude_code). A personal plan must not serve a shared service: local only.
-CLAUDE_CODE_PROVIDER = "claude-code"
-
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -153,12 +149,13 @@ class Settings(BaseSettings):
         return DEFAULT_ADMIN_PASSWORD if self.is_local else ""
 
 
-def require_local_for_claude_code(settings: Settings) -> None:
-    """The ``claude-code`` LLM provider runs on a personal Claude Code login: ``APP_ENV=local``
-    only. Checked at startup and again when the provider is built."""
+def require_local_provider(settings: Settings) -> None:
+    """A ``local_only`` LLM provider (``claude-code``) runs on a personal Claude Code login, which
+    must not serve a shared service: ``APP_ENV=local`` only. Checked at startup and when the
+    provider is built (:func:`aisearch.registry.check_llm_provider_allowed`)."""
     if not settings.is_local:
         raise ConfigError(
-            f"LLM_PROVIDER={CLAUDE_CODE_PROVIDER} is allowed only with APP_ENV=local: it answers "
+            f"LLM_PROVIDER={settings.llm_provider} is allowed only with APP_ENV=local: it answers "
             "through a personal Claude Code login, which must not serve a shared service. "
             f"Refusing to start with APP_ENV={settings.app_env}."
         )
@@ -171,8 +168,10 @@ def check_startup(settings: Settings) -> None:
     Anywhere else the password must be set and must not be ``admin``, and the ``claude-code``
     LLM provider (a personal login) is refused.
     """
-    if settings.llm_provider == CLAUDE_CODE_PROVIDER:
-        require_local_for_claude_code(settings)
+    # Imported here: the registry imports this module.
+    from aisearch import registry
+
+    registry.check_llm_provider_allowed(settings)
     if settings.is_local:
         return
     password = settings.admin_password_value()
