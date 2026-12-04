@@ -9,7 +9,11 @@ Fusion and reranking happen in the core (:mod:`aisearch.retrieval`). Talks to th
 * ``<alias>-v1-<model_version>``: the chunks, one index document per chunk (``_id`` is
   ``<document id>#<ordinal>``), reached only through the alias ``<alias>``. The mapping records
   the embedding model version and dimensions in ``_meta``; :meth:`ensure_index` refuses an
-  existing index of another model. A model change is a new index and an alias switch.
+  existing index of another model. A model change is a new index and an alias switch, which is
+  not something ``ensure_index`` does: with the alias already pointing at the old index it only
+  verifies and refuses. The "model change" methods (``create_model_index``, ``scan_chunks``,
+  ``write_chunks``, ``switch_alias``) do that work for ``python -m aisearch.cli index`` (see
+  :mod:`aisearch.reembed`).
 * ``<alias>-generations``: one small document per reindex generation (see below). It is its own
   index so that search never has to filter bookkeeping out. All writes to the chunk index use
   ``require_alias`` so a missing index is an error, never an auto-created, dynamically mapped one.
@@ -37,7 +41,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -88,9 +92,15 @@ def index_name(alias: str, model_version: str) -> str:
 
 
 def build_index_body(
-    alias: str, spec: IndexSpec, *, shards: int = 1, replicas: int = 0
+    alias: str,
+    spec: IndexSpec,
+    *,
+    shards: int = 1,
+    replicas: int = 0,
+    with_alias: bool = True,
 ) -> dict[str, Any]:
-    """Settings, mappings and the alias of a new chunk index."""
+    """Settings, mappings and (unless ``with_alias`` is False) the alias of a new chunk index.
+    A model change builds the new index without it and attaches it in one atomic switch."""
     fr_stop = {"type": "stop", "stopwords": "_french_"}
     en_stop = {"type": "stop", "stopwords": "_english_"}
     return {
@@ -185,7 +195,7 @@ def build_index_body(
                 },
             },
         },
-        "aliases": {alias: {}},
+        "aliases": {alias: {}} if with_alias else {},
     }
 
 
@@ -371,14 +381,18 @@ class ElasticsearchIndexBackend(IndexBackend):
 
     # --- writes ---
 
-    async def _bulk(self, alias: str, actions: list[dict[str, Any]]) -> None:
-        """Send index and delete actions (``actions`` alternates action line and source)."""
+    async def _bulk(
+        self, alias: str, actions: list[dict[str, Any]], *, require_alias: bool = True
+    ) -> None:
+        """Send index and delete actions (``actions`` alternates action line and source).
+        ``alias`` is an alias, or a concrete index name with ``require_alias=False`` (the
+        model-change copy writes to the new index before it has the alias)."""
         lines = [json.dumps(item, ensure_ascii=False, separators=(",", ":")) for item in actions]
         response = await self._call(
             "POST",
             f"/{alias}/_bulk",
             ndjson="\n".join(lines) + "\n",
-            params={"require_alias": "true"},
+            params={"require_alias": "true"} if require_alias else None,
             expected=(200, 404),
         )
         if response.status_code == 404:
@@ -602,6 +616,108 @@ class ElasticsearchIndexBackend(IndexBackend):
         )
         final = await self._read_generation(site, generation)
         return (final.deleted or 0) if final else deleted
+
+    # --- model change: a new index beside the live one, then an alias switch ---
+    # Not part of IndexBackend: another backend does its own version of this (see aisearch.reembed).
+
+    async def alias_indexes(self, site: SiteRef) -> list[str]:
+        """The concrete indexes the site's alias points at (empty when it does not exist)."""
+        response = await self._call("GET", f"/_alias/{site.index_alias}", expected=(200, 404))
+        return sorted(response.json()) if response.status_code == 200 else []
+
+    async def index_model_version(self, index: str) -> str | None:
+        """The embedding model version recorded in a chunk index's mapping; ``None`` if the
+        index does not exist."""
+        response = await self._call("GET", f"/{index}/_mapping", expected=(200, 404))
+        if response.status_code == 404:
+            return None
+        meta = next(iter(response.json().values())).get("mappings", {}).get("_meta", {})
+        return meta.get("embedding_model_version")
+
+    async def chunk_count(self, index: str) -> int:
+        """Chunks in an index, including writes of the last second."""
+        await self._call("POST", f"/{index}/_refresh")
+        response = await self._call("GET", f"/{index}/_count")
+        return int(response.json()["count"])
+
+    async def create_model_index(self, site: SiteRef, spec: IndexSpec) -> str:
+        """Create ``<alias>-v1-<model version>`` *without* the alias, unless it exists (then check
+        it is of this model: re-running a copy is allowed). Returns its name."""
+        name = index_name(site.index_alias, spec.embedding_model_version)
+        response = await self._call("GET", f"/{name}/_mapping", expected=(200, 404))
+        if response.status_code == 200:
+            self._check_existing(response.json(), spec)
+            return name
+        body = build_index_body(
+            site.index_alias, spec, shards=self._shards, replicas=self._replicas, with_alias=False
+        )
+        created = await self._call("PUT", f"/{name}", body=body, expected=(200, 400))
+        if created.status_code == 400 and (
+            _error_type(created) != "resource_already_exists_exception"
+        ):
+            raise UnavailableError("The search index failed to process the request.")
+        log.info("index_created", index=name)
+        return name
+
+    async def scan_chunks(
+        self, index: str, *, batch_size: int = 100
+    ) -> AsyncIterator[list[tuple[str, dict[str, Any]]]]:
+        """Every chunk of an index as ``(chunk id, stored source)``, in batches, by document and
+        ordinal. The stored source has the text, title, url, locale, type, taxonomy, metadata and
+        dates but not the vector or the per-language analysed copies."""
+        await self._call("POST", f"/{index}/_refresh")
+        after: list[Any] | None = None
+        while True:
+            body: dict[str, Any] = {
+                "size": batch_size,
+                "track_total_hits": False,
+                "sort": [{"doc_id": "asc"}, {"ordinal": "asc"}],
+            }
+            if after is not None:
+                body["search_after"] = after
+            hits = (await self._call("POST", f"/{index}/_search", body=body)).json()["hits"]["hits"]
+            if not hits:
+                return
+            yield [(hit["_id"], hit["_source"]) for hit in hits]
+            after = hits[-1]["sort"]
+
+    async def write_chunks(
+        self,
+        index: str,
+        rows: Sequence[tuple[str, dict[str, Any]]],
+        vectors: Sequence[Sequence[float]],
+        model_version: str,
+    ) -> None:
+        """Write chunks (as scanned from another index) into ``index`` with new vectors and the
+        new model version. Same ids, so repeating a write replaces and never duplicates."""
+        actions: list[dict[str, Any]] = []
+        for (chunk_id, stored), vector in zip(rows, vectors, strict=True):
+            language = _language(stored["locale"])
+            source = {
+                **stored,
+                f"title_{language}": stored["title"],
+                f"text_{language}": stored["text"],
+                "model_version": model_version,
+                "vector": [round(x, 7) for x in vector],
+            }
+            actions.append({"index": {"_id": chunk_id}})
+            actions.append(source)
+        await self._bulk(index, actions, require_alias=False)
+
+    async def switch_alias(self, site: SiteRef, index: str) -> list[str]:
+        """Point the site's alias at ``index`` and away from every other index, in one atomic
+        request: a search sees the old index or the new one, never neither. Returns the indexes
+        the alias pointed at before (kept, not deleted: they are the way back)."""
+        alias = site.index_alias
+        previous = await self.alias_indexes(site)
+        actions: list[dict[str, Any]] = [
+            {"remove": {"index": name, "alias": alias}} for name in previous if name != index
+        ]
+        actions.append({"add": {"index": index, "alias": alias}})
+        await self._call("POST", "/_aliases", body={"actions": actions})
+        self._ensured = {key for key in self._ensured if key[0] != alias}
+        log.info("alias_switched", alias=alias, to_index=index, from_indexes=previous)
+        return previous
 
     # --- search ---
 
