@@ -550,6 +550,8 @@ def test_the_guard_accepts_content_selects(sql: str):
         "SELECT nid FROM node_field_data INTO OUTFILE '/tmp/x'",
         "SELECT nid FROM node_field_data FOR UPDATE",
         "SELECT SLEEP(10)",
+        "SELECT n.nid, u.pass FROM node_field_data, users_field_data u",
+        "SELECT n.nid FROM node_field_data n, users_field_data u WHERE u.uid = n.uid",
     ],
 )
 def test_the_guard_refuses_everything_else(sql: str):

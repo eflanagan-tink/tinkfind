@@ -164,6 +164,10 @@ _ALLOWED_TABLE = re.compile(
     r"|block_content_field_data|(?:node|paragraph|block_content)__[a-z0-9_]+)$"
 )
 _TABLE_REF = re.compile(r"\b(?:FROM|JOIN)\s+`?([A-Za-z0-9_]+)`?", re.IGNORECASE)
+# A comma join (``FROM a, b`` or ``FROM a x, b``) names a table _TABLE_REF does not see: refused.
+_COMMA_JOIN = re.compile(
+    r"\bFROM\s+`?[A-Za-z0-9_]+`?(?:\s+(?:AS\s+)?`?[A-Za-z0-9_]+`?)?\s*,", re.IGNORECASE
+)
 # A lone SELECT that only reads: no second statement, comment, file output, row lock or sleep.
 _FORBIDDEN_SQL = re.compile(
     r";|--|/\*|#|\b(?:INTO|OUTFILE|DUMPFILE|LOCK|FOR\s+UPDATE|SLEEP|BENCHMARK|GET_LOCK)\b",
@@ -178,7 +182,11 @@ class ReadOnlyViolation(ConfigError):
 def check_select_sql(sql: str) -> None:
     """Raise :class:`ReadOnlyViolation` unless ``sql`` is one ``SELECT`` over allowed tables."""
     text = sql.strip()
-    if not text.upper().startswith("SELECT") or _FORBIDDEN_SQL.search(text):
+    if (
+        not text.upper().startswith("SELECT")
+        or _FORBIDDEN_SQL.search(text)
+        or _COMMA_JOIN.search(text)
+    ):
         raise ReadOnlyViolation(
             "Only a single SELECT statement may be sent to the Drupal database."
         )

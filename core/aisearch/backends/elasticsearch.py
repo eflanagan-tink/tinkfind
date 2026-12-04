@@ -718,6 +718,12 @@ class ElasticsearchIndexBackend(IndexBackend):
             actions.append(_indexed(stored, vector, model_version))
         await self._bulk(index, actions, require_alias=False)
 
+    async def delete_chunks(self, index: str, chunk_ids: Sequence[str]) -> None:
+        """Delete chunks of ``index`` by id (a chunk already gone is not an error)."""
+        if chunk_ids:
+            actions = [{"delete": {"_id": chunk_id}} for chunk_id in chunk_ids]
+            await self._bulk(index, actions, require_alias=False)
+
     async def switch_alias(
         self, site: SiteRef, index: str, *, previous: Sequence[str] | None = None
     ) -> list[str]:

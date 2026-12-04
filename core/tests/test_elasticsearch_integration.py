@@ -486,6 +486,17 @@ async def test_reembedding_twice_replaces_and_never_duplicates(
     assert await backend.chunk_count(second.target_index) == 3
 
 
+async def test_a_repeat_reembed_drops_what_the_live_index_lost(
+    backend: ElasticsearchIndexBackend, site: SiteRef
+) -> None:
+    await seed(backend, site)
+    first = await reembed_site(backend, ALT, site)
+    assert await backend.delete_document(site, "2:en")
+    second = await reembed_site(backend, ALT, site)
+    assert second.chunks == 2
+    assert await backend.chunk_count(first.target_index) == 2  # 2:en is not brought back
+
+
 async def test_a_switch_is_refused_without_the_new_index_or_with_an_unfinished_copy(
     backend: ElasticsearchIndexBackend, site: SiteRef
 ) -> None:

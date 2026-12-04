@@ -29,7 +29,6 @@ from aisearch.tenants.service import IssuedKey, TenantService
 if TYPE_CHECKING:
     from aisearch.connectors.base import ReportingConnector
     from aisearch.connectors.push import CrawlSummary
-    from aisearch.interfaces import Embedder
 
 app = typer.Typer(help="Manage AI Search tenants and API keys.", no_args_is_help=True)
 tenant_app = typer.Typer(help="Tenants (one per site).", no_args_is_help=True)
@@ -206,9 +205,9 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, Reindexable]:
 
 
 @asynccontextmanager
-async def _index_run(backend: Reindexable, embedder: Embedder | None = None) -> AsyncIterator[None]:
-    """An ``index`` command's work: a re-index error becomes a message and exit code 1, and the
-    embedder (when there is one) and the backend are closed whatever happens."""
+async def _index_run(backend: Reindexable) -> AsyncIterator[None]:
+    """An ``index`` command's work: a re-index or configuration error (a bad EMBEDDER, a missing
+    ``ml`` extra) becomes a message and exit code 1, and the backend is closed whatever happens."""
     from aisearch.reembed import ReindexError
 
     try:
@@ -218,8 +217,6 @@ async def _index_run(backend: Reindexable, embedder: Embedder | None = None) -> 
     except (AppError, ConfigError) as exc:
         raise _fail(getattr(exc, "detail", None) or str(exc)) from exc
     finally:
-        if embedder is not None:
-            await embedder.aclose()
         await backend.aclose()
 
 
@@ -242,7 +239,6 @@ def index_reembed(
     settings, site_ref, backend = _index_site(site)
 
     async def main() -> None:
-        embedder = registry.create_embedder(settings)
         last = time.monotonic()
 
         def progress(chunks: int) -> None:
@@ -251,11 +247,15 @@ def index_reembed(
                 last = time.monotonic()
                 typer.echo(f"  {chunks} chunks")
 
-        async with _index_run(backend, embedder):
-            await embedder.warmup()
-            result = await reembed_site(
-                backend, embedder, site_ref, batch_size=batch_size, progress=progress
-            )
+        async with _index_run(backend):
+            embedder = registry.create_embedder(settings)
+            try:
+                await embedder.warmup()
+                result = await reembed_site(
+                    backend, embedder, site_ref, batch_size=batch_size, progress=progress
+                )
+            finally:
+                await embedder.aclose()
         typer.echo(
             f"{result.chunks} chunks of {result.source_index} embedded with "
             f"{result.model_version} into {result.target_index}."
@@ -291,8 +291,8 @@ def index_switch_alias(
     settings, site_ref, backend = _index_site(site)
 
     async def main() -> None:
-        version = model_version or registry.embedder_model_version(settings)
         async with _index_run(backend):
+            version = model_version or registry.embedder_model_version(settings)
             result = await switch_site(backend, site_ref, version, force=force)
         typer.echo(
             f"{site_ref.index_alias} now points at {result.index} ({result.chunks} chunks); "
@@ -629,7 +629,9 @@ def drupal_import(
         await _push_run(
             DrupalDbConnector(config, lambda: PyMySqlDatabase(db_settings)),
             site=site,
-            locales=config.locales,
+            # The site's locales are not known here: all supported ones, so that a --locale
+            # subset counts as a restricted run (DrupalDbConfig.is_complete) and deletes nothing.
+            locales=SUPPORTED_LOCALES,
             core=core,
             since_at=since_at,
             generation=generation,

@@ -426,6 +426,10 @@ class Reindexable(Protocol):
         """Write scanned chunks into ``index`` with new vectors; same ids, so a repeat replaces."""
         ...
 
+    async def delete_chunks(self, index: str, chunk_ids: Sequence[str]) -> None:
+        """Delete chunks of ``index`` by id (one already gone is not an error)."""
+        ...
+
     async def switch_alias(
         self, site: SiteRef, index: str, *, previous: Sequence[str] | None = None
     ) -> list[str]:

@@ -76,7 +76,8 @@ async def reembed_site(
     progress: Callable[[int], None] | None = None,
 ) -> ReembedResult:
     """Copy the live index of ``site`` into ``<alias>-v1-<embedder.model_version>``, embedding
-    every chunk with ``embedder``. Safe to repeat (same chunk ids: a second run replaces)."""
+    every chunk with ``embedder``. Safe to repeat (same chunk ids: a second run replaces, and
+    drops the chunks the live index no longer has)."""
     source = await _live_index(backend, site)
     spec = IndexSpec(embedder.dimensions, embedder.model_version)
     # Creates nothing when the live index already is the target (it only checks its model).
@@ -105,8 +106,24 @@ async def reembed_site(
         chunks += len(batch)
         if progress is not None:
             progress(chunks)
+    # A repeat run: chunks an earlier copy wrote that the live index no longer has (a deleted
+    # document, a document now cut into fewer chunks) go, or the switch would bring them back.
+    copied = {chunk_id for _, (chunk_id, _) in pending}
+    stale = [
+        chunk_id
+        async for rows in backend.scan_chunks(target, batch_size=batch_size)
+        for chunk_id, _ in rows
+        if chunk_id not in copied
+    ]
+    for start in range(0, len(stale), batch_size):
+        await backend.delete_chunks(target, stale[start : start + batch_size])
     log.info(
-        "site_reembedded", tenant_id=site.tenant_id, source=source, target=target, chunks=chunks
+        "site_reembedded",
+        tenant_id=site.tenant_id,
+        source=source,
+        target=target,
+        chunks=chunks,
+        stale_deleted=len(stale),
     )
     return ReembedResult(source, target, spec.embedding_model_version, chunks)
 
