@@ -6,7 +6,8 @@ the LLM, the crawler and the widget plug into.
 
 **Status: ingestion and search.** The write path (`PUT`/`DELETE` documents, `documents:bulk`, reindex by generation),
 `/v1/search` (hybrid BM25 + kNN, RRF in the core) and `/v1/health` work against the real Elasticsearch, with
-the interim stand-ins for the embedder and reranker (see [Ingestion and search](#ingestion-and-search)).
+the hashing stand-in or the real bge-m3 embedder, and the lexical stand-in reranker (see
+[Ingestion and search](#ingestion-and-search) and [The bge-m3 embedder](#the-bge-m3-embedder)).
 `/v1/answer` streams results and a cited summary (see [Answers](#answers)); the pluggable parts are in
 [Extension points](#extension-points).
 
@@ -35,7 +36,8 @@ below, which pins and hashes `setuptools` (and `pip`) in the files; then plain `
 
 `requirements.txt` (runtime) and `requirements-dev.txt` are compiled with hashes from the exact pins in
 `pyproject.toml`: `pip-compile --generate-hashes --strip-extras pyproject.toml -o requirements.txt` and
-`pip-compile --generate-hashes --extra dev pyproject.toml -o requirements-dev.txt`.
+`pip-compile --generate-hashes --extra dev pyproject.toml -o requirements-dev.txt`. `requirements-ml.txt` is the
+third lock, for the optional real embedder: see [The bge-m3 embedder](#the-bge-m3-embedder).
 
 Elasticsearch runs with security on. The `elastic` password is `ELASTIC_PASSWORD` in the git-ignored
 repo-root `.env` (docker compose reads it); the core reads the same value as `ELASTICSEARCH_PASSWORD`.
@@ -50,7 +52,10 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `APP_ENV` | `local` | `local`, `int`, `qa`, `pp`, `prod`. Outside `local` the app **refuses to start** unless `ADMIN_PASSWORD` is set and is not `admin` |
 | `DATABASE_URL` | `sqlite:///./aisearch.db` | Tenant and key store (SQLAlchemy URL; MariaDB later) |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | `admin`, `admin` (local only) | The one admin account |
-| `INDEX_BACKEND`, `EMBEDDER` (`hashing`), `RERANKER` (`none`, `lexical`), `LLM_PROVIDER`, `RATE_LIMITER` | `elasticsearch`, `hashing`, `none`, `stub`, `memory` | Implementation to use, by name (an unknown name stops the start and lists the available ones) |
+| `INDEX_BACKEND`, `EMBEDDER` (`hashing`, `bge-m3`), `RERANKER` (`none`, `lexical`), `LLM_PROVIDER`, `RATE_LIMITER` | `elasticsearch`, `hashing`, `none`, `stub`, `memory` | Implementation to use, by name (an unknown name stops the start and lists the available ones) |
+| `EMBEDDER_MODEL`, `EMBEDDER_MODEL_REVISION` | `BAAI/bge-m3`, a pinned commit | `EMBEDDER=bge-m3` only. The Hugging Face id and the revision to load; the revision is pinned because the weights are a `.bin` (pickle) file, so what runs is the approved commit (empty: follow `main`) |
+| `EMBEDDER_MODEL_PATH`, `EMBEDDER_CACHE_DIR`, `EMBEDDER_OFFLINE` | unset, unset (`HF_HOME`), `false` | A local model directory (a mirror: wins over the id, never touches the network); the Hugging Face cache (default `HF_HOME`, else `~/.cache/huggingface`, outside the repo); never reach the Hub (the model must be cached) |
+| `EMBEDDER_MAX_SEQ_LENGTH`, `EMBEDDER_QUERY_MAX_SEQ_LENGTH`, `EMBEDDER_BATCH_SIZE`, `EMBEDDER_THREADS`, `EMBEDDER_PRELOAD` | `512`, `128`, `16`, unset (one per CPU), `true` | Tokens kept per chunk and per query; chunks per forward pass; PyTorch threads; load the model at start so a bad setup stops the start (`false`: first use) |
 | `ELASTICSEARCH_URL`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` | local ES | Elasticsearch access |
 | `ELASTICSEARCH_TIMEOUT_SECONDS`, `ELASTICSEARCH_REPLICAS` | `30`, `0` | Request timeout; replicas of a new site index (0 on a single node, 1 in production) |
 | `RATE_LIMIT_*` | governance.md section 4 | Per-site and per-visitor limits |
@@ -260,7 +265,7 @@ Tests drive the real ASGI app through `httpx.AsyncClient` with an in-memory SQLi
 Elasticsearch: `tests/memory_index.py` is a small in-memory index backend. `tests/test_elasticsearch_integration.py`
 (marked `integration`) tests the real backend and upsert-to-search against the local Elasticsearch, using throwaway
 `zz-test-<random>` indexes it deletes afterwards; it skips itself when Elasticsearch is not reachable
-(`pytest -m "not integration"` leaves it out). The eval harness has its own self-tests (`tests/test_evals_*.py`): metric units, an in-process run on synthetic documents, and one run against the local Elasticsearch.
+(`pytest -m "not integration"` leaves it out). `pytest -m model` runs the tests that load the real bge-m3 (see [The bge-m3 embedder](#the-bge-m3-embedder); they skip when the model is not cached). The eval harness has its own self-tests (`tests/test_evals_*.py`): metric units, an in-process run on synthetic documents, and one run against the local Elasticsearch.
 
 ## Layout
 
@@ -283,7 +288,9 @@ aisearch/
   answering.py      /v1/answer orchestration: results, LLM events, done, degraded mode
   redaction.py      PII redaction of the query before it reaches the LLM
   backends/elasticsearch.py   IndexBackend on Elasticsearch (Basic licence: BM25 and kNN, no RRF/ELSER)
-  embedders/hashing.py        interim feature-hashing embedder (stand-in for bge-m3)
+  embedders/hashing.py        interim feature-hashing embedder (stand-in)
+  embedders/bge_m3.py         bge-m3 on CPU (dense, thread offload, lazy load; needs the `ml` extra)
+  reembed.py          model change: re-embed a site into a new index, then switch the alias (CLI `index`)
   rerankers/lexical.py        interim lexical reranker (stand-in for bge-reranker)
   ingestion/          clean.py (HTML to text), chunking.py, service.py (validate, embed, upsert, reindex)
   retrieval.py        retrieve(): BM25 + kNN, RRF fusion, optional rerank
@@ -321,8 +328,109 @@ as separate requests filtered by locale (and types, taxonomy), fuses them with R
 
 **The stand-ins are not the target** (ADR-0002, "Interim stand-ins"). `EMBEDDER=hashing` is deterministic feature
 hashing: it finds shared words and word forms, not meaning, and not across languages. `RERANKER=lexical` rereads
-term overlap. Eval numbers measured with them are not representative. Moving to bge-m3 is a re-embed into a new
-index and an alias switch; the model version check keeps the two from mixing.
+term overlap. Eval numbers measured with them are not representative. The real embedder is `EMBEDDER=bge-m3`
+([next section](#the-bge-m3-embedder)); the reranker is still the lexical stand-in. Moving a site to another
+embedding model is a re-embed into a new index and an alias switch, done by two CLI commands (below); the model
+version check keeps two models from mixing.
+
+## The bge-m3 embedder
+
+`EMBEDDER=bge-m3` (ADR-0002): BAAI/bge-m3, dense vectors only, 1024 dimensions, L2-normalised, on CPU. The code is
+`aisearch/embedders/bge_m3.py`; its docstring is the specification. It uses `transformers` and PyTorch directly:
+the dense vector is the first token's final hidden state, normalised, so `sentence-transformers` and its extra
+dependencies are not needed.
+
+**Install.** The ML stack is an optional extra, `ml`, with its own hashed lock, `requirements-ml.txt`: the runtime
+set plus the CPU-only PyTorch build (`torch==2.15.0+cpu`, from PyTorch's index, which the lock names in its
+`--extra-index-url` line) and `transformers`. Without it the base service stays small and `EMBEDDER=bge-m3` stops the
+start with the command below.
+
+```bash
+cd core
+.venv/bin/python -m pip install --no-deps --require-hashes -r requirements-dev.txt   # as in Setup
+.venv/bin/python -m pip install --no-deps --require-hashes -r requirements-ml.txt    # base + torch (CPU) + transformers
+.venv/bin/python -m pip install -e . --no-deps
+```
+
+The ml lock holds the runtime and ML packages, not the dev tools, so install the dev lock first for tests and lint.
+Compile it with `pip-compile --generate-hashes --strip-extras --extra ml --extra-index-url
+https://download.pytorch.org/whl/cpu pyproject.toml -o requirements-ml.txt` (the hashes cover every wheel the
+two indexes list for these versions; recompile on the Python you deploy). Do not use `pip install .[ml]`: it would
+look for the `+cpu` build on PyPI. `pip check` reports `setuptools` missing for torch: as with the dev lock, it is
+left out as an "unsafe" pin and inference does not need it. Pins are exact: `torch` and `transformers` in
+`pyproject.toml`, everything else by the compile.
+
+**The model** (about 2.3 GB, `pytorch_model.bin`) comes from the Hugging Face cache, outside the repo. Without
+`EMBEDDER_OFFLINE` the first start downloads it (only the weights, config and tokenizer, at the pinned revision).
+To fetch it ahead of time, or into a directory that production mounts:
+
+```bash
+.venv/bin/python -c "
+from huggingface_hub import snapshot_download
+print(snapshot_download('BAAI/bge-m3', revision='5617a9f61b028005a4858fdac845db406aefb181',
+      allow_patterns=['config.json', 'tokenizer*.json', 'special_tokens_map.json', 'pytorch_model.bin']))"
+# a mirror instead of the cache: add local_dir='/srv/models/bge-m3', then EMBEDDER_MODEL_PATH=/srv/models/bge-m3
+```
+
+`EMBEDDER_MODEL_PATH` and `EMBEDDER_OFFLINE` stop every Hugging Face call (they set `HF_HUB_OFFLINE` for the process:
+`local_files_only` alone still lets transformers ask the Hub about safetensors conversions), which is how a hosted
+environment must run (hosting.md section 4.4: weights are an Artifactory artifact, never fetched at runtime).
+
+**Behaviour.**
+
+- No instruction prefix: bge-m3 is trained without "query: " and "passage: " prefixes, so `kind` only changes the length
+  limit (`EMBEDDER_QUERY_MAX_SEQ_LENGTH` for a query, `EMBEDDER_MAX_SEQ_LENGTH` for a chunk, which is cut, never rejected).
+  A 256-word French chunk with its title is about 370 tokens, under the 512 default.
+- `model_version` is `bge-m3-dense-v1`; a limit other than 512 changes the vectors of long chunks, so it becomes
+  `bge-m3-dense-v1-len<N>` and an index never mixes the two.
+- Inference runs on one worker thread (PyTorch uses every CPU for one pass; a second pass in parallel would only
+  compete). A call is cut into batches of `EMBEDDER_BATCH_SIZE`, by text length so that padding stays small, and awaited
+  one batch at a time, so a visitor's query waits for the batch in flight and not for a whole ingestion call. The event loop
+  is never blocked.
+- The model loads once per process, at start with `EMBEDDER_PRELOAD` (a missing extra, path or cached file stops the
+  start with a clear message), else on first use. Measured RAM is about 2 GB resident per process, 2.6 GB at peak
+  (weights are memory-mapped and paged in by the first forward passes): with several uvicorn workers, size for one copy
+  each. docs/hosting.md section 12.1 has the measurements; `scripts/bench_embedder.py` repeats them.
+- Query embeddings are cached by model version and a digest of the query (`embedcache.py`).
+
+Tests: `pytest` runs the unit tests with a fake encoder (`tests/test_bge_m3_embedder.py`). `pytest -m model` loads the
+real model (`tests/test_bge_m3_model.py`: dimensions, unit length, a French query closer to its French and English
+paraphrases than to an unrelated sentence) and skips itself when the extra or the cached model is missing; a test never
+downloads anything.
+
+### Moving a site to another embedding model
+
+What the backend does, accurately. The index of a site is `<alias>-v1-<model_version>` behind the alias
+`<prefix>-<slug>`. `ensure_index` runs before every write and search and only *verifies*: when the alias exists and its
+index was built with another model, it refuses (503, `index_model_mismatch` in the log). It creates
+`<alias>-v1-<model_version>` only when the alias does not exist, that is, for a new site. So setting `EMBEDDER=bge-m3`
+on a service with an existing hashing site does not create a new index: that site's searches and writes answer 503
+until the site is moved. Moving is two explicit steps, not a crawl:
+
+```bash
+cd core
+# 1. Copy: with the NEW embedder selected. Creates <alias>-v1-bge-m3-dense-v1 without the alias, reads every chunk of
+#    the live index (the stored title and text), embeds it again, writes it there. The site keeps answering from the
+#    old index. Safe to repeat (a repeat replaces). Needs the ml extra and the model, like the service.
+EMBEDDER=bge-m3 .venv/bin/python -m aisearch.cli index reembed via-rail-demo
+# 2. Switch, once the copy is complete: stop writes (a crawl, PUTs), then
+EMBEDDER=bge-m3 .venv/bin/python -m aisearch.cli index switch-alias via-rail-demo
+#    and start every API node with EMBEDDER=bge-m3.
+```
+
+`switch-alias` moves the alias in one atomic request (a search sees the old index or the new one, never neither), and
+refuses an index that does not exist, is of another model, or holds fewer chunks than the live one (an unfinished
+copy or documents added since; `--force` overrides). The old index is kept, which is the way back:
+`index switch-alias via-rail-demo --model-version hashing-v1-1024`, with `EMBEDDER=hashing` on the nodes. Delete it by hand
+once the new one is verified (ADR-0002 proposes 14 days):
+`curl -u elastic:$ELASTICSEARCH_PASSWORD -X DELETE localhost:9200/aisearch-via-rail-demo-v1-hashing-v1-1024`.
+
+Things to know: (1) `reembed` copies the index as it is when it scans: a document written or deleted afterwards is not
+carried, so pause writes between the last copy and the switch, or run a full crawl after it (a full generation re-adds
+what was missed and deletes what is gone). (2) A running node has cached that its model check passed. After the switch,
+a node still on the old `EMBEDDER` would write old-model vectors into the new index, so restart every node with the
+switch. (3) The new index doubles the site's storage until the old one is deleted. (4) CPU speed is the cost: see the
+measured chunks per second in docs/hosting.md section 12.
 
 ## Extension points
 
@@ -337,7 +445,7 @@ rules: methods are `async`; build with `from_settings(settings)`; release in `ac
 | Interface | Selected by | Implement in | What an implementation must do |
 | --- | --- | --- | --- |
 | `IndexBackend` | `INDEX_BACKEND` | `aisearch/backends/elasticsearch.py` (done) | One index per site behind `site.index_alias`; `upsert_document` replaces **all** chunks of a document id; `delete_document`, `delete_documents(doc_type, locale)` (returns documents, not chunks); `mark_generation` and `purge_stale` with the refreshed-in-generation rule and persisted, shared state (404 if never marked, 409 after completion, idempotent); `bm25_search` and `knn_search` as separate calls with locale, type and taxonomy filters, fusion and rerank stay in the core; one embedding model version per index; `health` never raises |
-| `Embedder` | `EMBEDDER` (`hashing`; `bge-m3` planned) | `aisearch/embedders/hashing.py` (done: deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
+| `Embedder` | `EMBEDDER` (`hashing`, `bge-m3`) | `aisearch/embedders/hashing.py` (done: deterministic, no download), `bge_m3.py` (done: the real model, needs the `ml` extra) | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; optional `warmup()` loads a model at start; no text leaves Tink hosting |
 | `Reranker` | `RERANKER` (`none`, `lexical`; `bge-reranker` planned) | `aisearch/rerankers/lexical.py` (done, stand-in), later `bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
 | `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
 | `SourceConnector` | no switch: the `crawl` command builds the connector (`SitemapConnector.from_settings` reads `CRAWLER_*`) | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |

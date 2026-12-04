@@ -99,7 +99,7 @@ PROD is 11 VMs plus the LLM. INT and QA could co-locate the API and worker units
 
 ### 4.4 Embedding and reranker inference: GPU or CPU
 
-Models: bge-m3 (embeddings, 1,024 dimensions) and bge-reranker-v2-m3 (cross-encoder reranker), the defaults and example in ADR-0002. These are the targets: model downloads are not approved yet, so development uses stand-ins (section 12) and this sizing applies once the project owner approves the download. Both are confirmed on the Phase 0 eval set, and the reranker ships only if its gain justifies its latency; the sizing here is the worst case where both ship. Both are XLM-RoBERTa-large class models of about 570 million parameters, so each is about 2.3 GB in float32 and about 1.2 GB in float16. Both fit in 16 GB of VRAM with room for batches.
+Models: bge-m3 (embeddings, 1,024 dimensions) and bge-reranker-v2-m3 (cross-encoder reranker), the defaults and example in ADR-0002. bge-m3 runs for real in local development since 2026-12-04, on CPU (section 12 has the measurements, which replace the estimates below for that model on that machine); the reranker is still a stand-in because its download is not approved, so its rows below remain arithmetic. Both are confirmed on the Phase 0 eval set, and the reranker ships only if its gain justifies its latency; the sizing here is the worst case where both ship. Both are XLM-RoBERTa-large class models of about 570 million parameters, so each is about 2.3 GB in float32 and about 1.2 GB in float16. Both fit in 16 GB of VRAM with room for batches.
 
 Back-of-envelope arithmetic. A forward pass costs about 2 times the non-embedding parameters (about 0.3 billion) times the tokens. A CPU VM of 16 vCPU delivers perhaps 0.2 to 0.5 TFLOPS in practice; a data-centre inference GPU (T4, L4, A10 class) delivers tens of TFLOPS in float16. These figures are assumptions to check by benchmark.
 
@@ -352,8 +352,8 @@ Decided by the project owner, 2026-12-03. Phase 1 is developed locally, with onl
 | Tenants and API keys | SQLite file | MariaDB, through the same DB layer |
 | Rate-limit counters | In memory, single process | Redis, behind an interface |
 | LLM | Claude through the Anthropic API (ADR-0004): official `anthropic` SDK, default model `claude-opus-5-5`, configurable per site, streaming, `output_config.effort` `low`. API key from the local environment, never committed. | Same provider, key from Vault; in-house LLM later through the same interface |
-| Embedder | Stand-in: deterministic feature-hashing of word and character n-grams into 1,024 dimensions, no download | bge-m3, once the owner approves the download (ADR-0002) |
-| Reranker | No-op or lexical stand-in | bge-reranker-v2-m3, same condition |
+| Embedder | bge-m3 on CPU (`EMBEDDER=bge-m3`: dense, 1,024 dimensions, CPU-only PyTorch, model from the local Hugging Face cache; approved 2026-12-04). The deterministic feature-hashing stand-in stays selectable for tests and quick runs | bge-m3, weights from Artifactory loaded from a mounted path in offline mode (section 4.4, core/README.md) |
+| Reranker | No-op or lexical stand-in (bge-reranker-v2-m3 is not approved) | bge-reranker-v2-m3, once approved |
 | Admin account | Seeded `admin` / `admin` | Set at bootstrap from a secret; start-up is refused while it is the default or unset (QA, PP, PROD) |
 | Eval content | Local instance of the VIA Rail site, provided by the project owner (`eval/README.md`) | Per environment |
 
@@ -361,6 +361,29 @@ Rules for the local stack:
 
 - The DB layer and the rate limiter sit behind interfaces, so SQLite versus MariaDB and in-memory versus Redis are configuration. A single process shares one in-memory counter, so the local limiter does not test multi-node behaviour: that is asserted in a hosted environment.
 - The local `admin` / `admin` seed is only created when the environment is `local`. A test checks that QA, PP and PROD configuration with a default or empty admin password fails to start.
-- Eval results with the stand-in embedder and reranker, and with content-derived queries, are not representative. Relevance and latency targets are not asserted locally (section 7.2).
+- Eval results with the stand-in reranker (or the hashing embedder), and with content-derived queries, are not representative. Relevance and latency targets are not asserted locally (section 7.2).
 - Queries are redacted for PII before they reach the Anthropic API, also in development (governance section 6). Use public content only.
 - Elasticsearch runs single node, security settings as in the official image defaults for local use. It is bound to localhost and not reused for any other environment.
+
+### 12.1 Measured: bge-m3 on this development machine
+
+Measured 2026-12-04 on the developer machine: 6 CPUs, 15 GB RAM, no GPU (WSL2 on a shared workstation), Python 3.14, PyTorch 2.15.0 CPU build, transformers 5.26.0, float32, 6 PyTorch threads, model revision `5617a9f`. Through the real `BgeM3Embedder` (thread hop included), after a warm-up, with `scripts/bench_embedder.py`. The machine was shared with other jobs (load average 2 to 7 on 6 CPUs during the runs), so read these as orders of magnitude, not as a benchmark: the same step varied by a factor of two between runs.
+
+| What | Measured |
+| --- | --- |
+| First download of the model (2.3 GB, Hugging Face, pinned revision) | 36 s on this connection |
+| Import of torch and transformers | 1.5 s |
+| Model load, files in the page cache | 3.4 to 5.7 s (the weights are memory-mapped and paged in by the first forward passes) |
+| Memory (RSS) | 0.7 GB right after load, about 2.0 GB once in use, peak 2.6 GB while embedding batches of 16 to 32 chunks |
+| Query embedding, 50 short queries (2 to 7 words, FR and EN), one at a time | p50 81 to 96 ms, p95 160 to 256 ms (two runs; min 73 ms, max 641 ms) |
+| Passage throughput, chunks of 256 words plus a title (about 370 tokens, under the 512 limit) | batch 16: 0.56 to 1.07 chunks/s; batch 32: 0.79 to 1.16 chunks/s (4 runs each, 16 to 96 chunks per run). About one second per chunk, and no consistent gain from 32 within the noise: 16 stays the default |
+
+What it means for this plan:
+
+- Query embedding on CPU is fine, as section 4.4 estimated (tens to low hundreds of ms): the visitor-facing cost is about 0.1 s, and a repeated query costs nothing (the core caches query vectors).
+- Ingestion is the slow part: at about 1 chunk/s, 1,000 chunks take about 17 minutes and a 400,000-chunk site about 4.6 days on 6 CPUs. Section 4.4's estimate for the same reindex on 16 vCPU (1.5 to 3.5 days) is the same order if throughput scales with CPUs, which this run does not prove. A crawl pushes documents faster than they can be embedded, so a crawl of a large site is bounded by the embedder, and the first full index of a real site needs hours: plan for it, or use a GPU for ingestion.
+- A model change (`index reembed`) is the same cost, once per site.
+- Chunk throughput scales with the chunk length, so shorter chunks (the chunker cuts at 256 words) are proportionally cheaper.
+- One model copy is about 2 GB resident per process: size the API and worker VMs for one copy per uvicorn worker, or serve the model from a single process (section 4.4, "Serving").
+
+Reproduce: install the `ml` extra and fetch the model (core/README.md, "The bge-m3 embedder"), then run `core/.venv/bin/python scripts/bench_embedder.py` from `core/`. The numbers will move with the machine and its load.

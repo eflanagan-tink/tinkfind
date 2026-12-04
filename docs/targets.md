@@ -10,7 +10,7 @@ Exit criteria that depend on this file: Phase 0 "targets agreed"; Phase 1 "eval 
 
 - The eval set is about 50 queries, so about 25 per language. One query is about 4 points of recall in a single language, and a gap under about 8 points between two runs is noise. Targets are gates set with that sample size in mind; revisit them when the set grows.
 - The interim LLM is Claude (ADR-0004), so latency and cost are measured on it; the in-house LLM's latency, cost and FR quality stay unknown until it is accessible. Latency and cost proposals are provisional.
-- The eval set is written from the content of a local VIA Rail instance (no search logs for now, `eval/README.md`), and the development embedder is a stand-in (ADR-0002), so results are not representative of real traffic or of bge-m3.
+- The eval set is written from the content of a local VIA Rail instance (no search logs for now, `eval/README.md`), and the reranker is a stand-in (ADR-0002; the embedder can be the real bge-m3 on CPU), so results are not representative of real traffic, and a run with the hashing embedder says nothing about bge-m3.
 - Cost arithmetic with the interim provider (Claude Opus 5.5 at $4 per million input tokens and $20 per million output tokens): at the governance caps of 6,000 input and 500 output tokens, one answer costs at most about $0.034 ($0.024 input plus $0.010 output). Thinking tokens are billed as output, see governance section 3.
 - FR gets a slightly lower retrieval start than EN only because the plan has no evidence on the embedding model's FR quality. If the ADR shows parity, use one number.
 
