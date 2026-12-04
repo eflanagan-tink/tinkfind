@@ -194,8 +194,20 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
     services = prepared.services
     settings = services.settings
     assert prepared.llm_query is not None
+    llm = services.llm
+    # A provider may declare its own deadlines (the claude-code provider's CLI starts slowly).
+    first_token_limit = (
+        settings.llm_first_token_timeout_seconds
+        if llm.first_token_timeout_seconds is None
+        else llm.first_token_timeout_seconds
+    )
+    total_limit = (
+        settings.llm_total_timeout_seconds
+        if llm.total_timeout_seconds is None
+        else llm.total_timeout_seconds
+    )
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + settings.llm_total_timeout_seconds
+    deadline = loop.time() + total_limit
     hits = {hit.id: hit for hit in prepared.hits}
     request = AnswerInput(
         query=prepared.llm_query,
@@ -203,7 +215,7 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
         passages=tuple(prepared.passages),
         model=prepared.model,
     )
-    iterator = services.llm.stream_answer(request).__aiter__()
+    iterator = llm.stream_answer(request).__aiter__()
     call_started = loop.time()
     grouped: set[str] = set()
     try:
@@ -211,7 +223,7 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
             remaining = deadline - loop.time()
             timeout = remaining
             if run.first_token_seconds is None:
-                timeout = min(timeout, settings.llm_first_token_timeout_seconds)
+                timeout = min(timeout, first_token_limit)
             if timeout <= 0:
                 raise LLMTimeoutError("The LLM took too long.")
             try:
@@ -267,6 +279,8 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
 
 
 def cost_usd(services: Services, usage: AnswerUsageEvent) -> float:
+    if not services.llm.bills_per_token:
+        return 0.0  # a flat plan: tokens are recorded, there is no per-token price to apply
     s = services.settings
     uncached = max(0, usage.tokens_in - usage.cache_read_tokens - usage.cache_write_tokens)
     return (
