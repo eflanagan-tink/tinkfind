@@ -413,6 +413,17 @@ def render_body(
     return text
 
 
+def html_fragment_to_text(fragment: str) -> str:
+    """Plain text of an HTML fragment (the value of a CMS text field), cleaned like a page body:
+    headings on their own line, blocks separated by a blank line, list items as ``- item``, table
+    rows as ``cell | cell``, no scripts, styles, forms, svg or hidden text. A value without
+    markup comes back with its whitespace collapsed."""
+    if not fragment or not fragment.strip():
+        return ""
+    parser = LexborHTMLParser(f"<html><body>{fragment}</body></html>")
+    return render_body(parser.body)
+
+
 def _same(a: str, b: str) -> bool:
     return squash(a).casefold() == squash(b).casefold()
 

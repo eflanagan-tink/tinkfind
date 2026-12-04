@@ -353,5 +353,153 @@ def crawl(
     asyncio.run(main())
 
 
+DEFAULT_DB_CREDENTIAL_ENV = "DRUPAL_DB_PASSWORD"
+
+
+@app.command("drupal-import")
+def drupal_import(
+    site: Annotated[str, typer.Option(help="Site slug (names the run in logs and the output)")],
+    base_url: Annotated[
+        str,
+        typer.Option(help="Public site root for the document URLs, e.g. https://www.example.com"),
+    ],
+    db_url: Annotated[
+        str,
+        typer.Option(
+            envvar="DRUPAL_DB_URL",
+            help="mysql://user@host:port/database (no password: see --db-password-env)",
+        ),
+    ],
+    db_password_env: Annotated[
+        str, typer.Option(help="Environment variable holding the database password")
+    ] = DEFAULT_DB_CREDENTIAL_ENV,
+    bundle: Annotated[
+        list[str] | None,
+        typer.Option(
+            help=(
+                "Content type to read (repeat); default: every mapped type but text and "
+                "webform. Leaving a default type out means nothing is deleted"
+            )
+        ),
+    ] = None,
+    locale: Annotated[
+        list[str] | None, typer.Option(help="Locale to keep (repeat); default: all supported")
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option(
+            help="Incremental: only translations changed after this ISO time. Never completes"
+        ),
+    ] = None,
+    core_url: Annotated[
+        str, typer.Option(envvar="AISEARCH_CORE_URL", help="Core service URL")
+    ] = "http://127.0.0.1:8000",
+    key_env: Annotated[
+        str, typer.Option(help="Environment variable holding the site's secret key")
+    ] = DEFAULT_KEY_ENV,
+    key_file: Annotated[
+        Path | None, typer.Option(help="File holding the secret key (used instead of key-env)")
+    ] = None,
+    batch_size: Annotated[int, typer.Option(min=1, max=500)] = 200,
+    generation: Annotated[
+        str | None, typer.Option(help="Generation id (default: UTC time)")
+    ] = None,
+    max_error_ratio: Annotated[
+        float, typer.Option(min=0, max=1, help="Skip completing if more nodes than this failed")
+    ] = 0.05,
+    dry_run: Annotated[
+        Path | None,
+        typer.Option(help="Write the documents as JSONL to this file instead of pushing"),
+    ] = None,
+    allow_insecure_http: Annotated[
+        bool, typer.Option(help="Allow the key over plain http to a non-local core")
+    ] = False,
+) -> None:
+    """Read a Drupal site's published, anonymous-accessible content from its database and index it.
+
+    Strictly read-only (a read-only session, SELECT only, content tables only). A full import
+    sends every translation under one generation, then completes it, which deletes what the
+    import did not see. With --since, --bundle or --locale nothing is deleted. Needs the site's
+    secret key (AISEARCH_SITE_KEY or --key-file) unless --dry-run, and the database password in
+    DRUPAL_DB_PASSWORD (never an argument).
+    """
+    from aisearch.connectors.drupal_db import (
+        DEFAULT_BUNDLES,
+        DbSettings,
+        DrupalDbConfig,
+        DrupalDbConnector,
+        PyMySqlDatabase,
+    )
+    from aisearch.connectors.push import CoreClient, CoreError, new_generation, run_crawl
+    from aisearch.extract.dates import parse_timestamp
+    from aisearch.logconfig import configure_logging
+    from aisearch.models import SiteRef
+    from aisearch.net import check_core_url
+
+    configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    since_at: datetime | None = None
+    if since is not None:
+        since_at = parse_timestamp(since)
+        if since_at is None:
+            raise _fail("--since must be an ISO 8601 date or time.", 2)
+    try:
+        config = DrupalDbConfig(
+            base_url=base_url,
+            bundles=tuple(bundle or DEFAULT_BUNDLES),
+            locales=tuple(locale or SUPPORTED_LOCALES),
+        )
+        db_settings = DbSettings.from_url(db_url, os.environ.get(db_password_env, "").strip())
+        client_url = (
+            None if dry_run else check_core_url(core_url, allow_insecure=allow_insecure_http)
+        )
+    except (ValueError, ConfigError) as exc:  # bad options, check_core_url, bad URL
+        raise _fail(str(exc), 2) from exc
+    secret = None if dry_run else _secret_key(key_env, key_file)
+
+    async def main() -> None:
+        connector = DrupalDbConnector(config, lambda: PyMySqlDatabase(db_settings))
+        core = CoreClient(client_url, secret) if client_url and secret else None
+        run_id = generation or new_generation(incremental=since_at is not None)
+        site_ref = SiteRef(tenant_id=site, slug=site, index_alias="", locales=config.locales)
+        try:
+            summary = await run_crawl(
+                connector,
+                site_ref,
+                core=core,
+                generation=run_id,
+                since=since_at,
+                batch_size=batch_size,
+                dry_run_path=dry_run,
+                max_error_ratio=max_error_ratio,
+            )
+        except CoreError as exc:
+            raise _fail(str(exc)) from exc
+        except Exception as exc:  # the driver's errors: say what failed, never echo settings
+            raise _fail(f"Reading the Drupal database failed ({type(exc).__name__}).") from exc
+        finally:
+            if core is not None:
+                await core.aclose()
+        typer.echo(
+            f"generation {summary.generation}: {summary.documents} documents"
+            + (
+                f" written to {dry_run}"
+                if dry_run
+                else f", {summary.batches} batches, "
+                f"{summary.accepted} accepted, {summary.rejected} rejected"
+            )
+        )
+        if summary.counts:
+            typer.echo("  " + ", ".join(f"{k}={v}" for k, v in summary.counts.items()))
+        if summary.completed:
+            typer.echo(f"  completed: {summary.deleted} stale documents deleted")
+        else:
+            typer.secho(
+                "  not completed (nothing deleted): " + "; ".join(summary.not_completed),
+                fg=typer.colors.YELLOW if since_at or dry_run else typer.colors.RED,
+            )
+
+    asyncio.run(main())
+
+
 if __name__ == "__main__":
     app()
