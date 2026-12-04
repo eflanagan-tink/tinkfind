@@ -14,8 +14,9 @@ all. For a site that already has one, the move is two explicit steps, both run f
    stays, which is the way back (``switch_site`` to its model version); it is deleted by hand
    once the new one is verified (ADR-0002 proposes 14 days).
 
-What this does not do: it copies the live index as it is when the scan runs. A document written
-or deleted afterwards is not carried over, so pause writes between the last copy and the switch
+What this does not do: it copies the live index as it is when the scan runs (the whole index is
+read before the first chunk is embedded). A document written or deleted afterwards is not
+carried over, so pause writes between the last copy and the switch
 (or run a full crawl after it: a full generation re-adds what was missed and deletes what is gone).
 """
 
@@ -24,9 +25,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from aisearch.backends.elasticsearch import ElasticsearchIndexBackend, index_name
 from aisearch.ingestion.chunking import embedding_text
-from aisearch.interfaces import Embedder, IndexSpec
+from aisearch.interfaces import Embedder, IndexSpec, Reindexable
 from aisearch.logconfig import get_logger
 from aisearch.models import SiteRef
 
@@ -52,7 +52,7 @@ class SwitchResult:
     chunks: int
 
 
-async def _live_index(backend: ElasticsearchIndexBackend, site: SiteRef) -> str:
+async def _live_index(backend: Reindexable, site: SiteRef) -> str:
     indexes = await backend.alias_indexes(site)
     if not indexes:
         raise ReindexError(
@@ -68,7 +68,7 @@ async def _live_index(backend: ElasticsearchIndexBackend, site: SiteRef) -> str:
 
 
 async def reembed_site(
-    backend: ElasticsearchIndexBackend,
+    backend: Reindexable,
     embedder: Embedder,
     site: SiteRef,
     *,
@@ -79,19 +79,30 @@ async def reembed_site(
     every chunk with ``embedder``. Safe to repeat (same chunk ids: a second run replaces)."""
     source = await _live_index(backend, site)
     spec = IndexSpec(embedder.dimensions, embedder.model_version)
-    target = index_name(site.index_alias, spec.embedding_model_version)
+    # Creates nothing when the live index already is the target (it only checks its model).
+    target = await backend.create_model_index(site, spec)
     if target == source:
         raise ReindexError(
             f"The live index {source!r} already uses {embedder.model_version!r}: "
             "nothing to do. Set EMBEDDER to the model to move to."
         )
-    await backend.create_model_index(site, spec)
+    # Read everything first, then embed by increasing length: a batch of texts of similar length
+    # needs little padding, which is most of the cost on a CPU. Chunks are written by id, so the
+    # order they are embedded in does not matter.
+    pending = [
+        (embedding_text(stored["title"], stored["text"]), (chunk_id, stored))
+        async for rows in backend.scan_chunks(source, batch_size=batch_size)
+        for chunk_id, stored in rows
+    ]
+    pending.sort(key=lambda item: len(item[0]))
     chunks = 0
-    async for rows in backend.scan_chunks(source, batch_size=batch_size):
-        texts = [embedding_text(stored["title"], stored["text"]) for _, stored in rows]
-        vectors = await embedder.embed(texts, kind="document")
-        await backend.write_chunks(target, rows, vectors, spec.embedding_model_version)
-        chunks += len(rows)
+    for start in range(0, len(pending), batch_size):
+        batch = pending[start : start + batch_size]
+        vectors = await embedder.embed([text for text, _ in batch], kind="document")
+        await backend.write_chunks(
+            target, [row for _, row in batch], vectors, spec.embedding_model_version
+        )
+        chunks += len(batch)
         if progress is not None:
             progress(chunks)
     log.info(
@@ -101,7 +112,7 @@ async def reembed_site(
 
 
 async def switch_site(
-    backend: ElasticsearchIndexBackend,
+    backend: Reindexable,
     site: SiteRef,
     model_version: str,
     *,
@@ -113,7 +124,7 @@ async def switch_site(
     still runs the old one has cached that its check passed and would write old vectors into the
     new index, so stop writes and restart the nodes with the switch."""
     live = await _live_index(backend, site)
-    target = index_name(site.index_alias, model_version)
+    target = backend.index_for_model(site, model_version)
     if target == live:
         raise ReindexError(f"The alias already points at {target!r}.")
     recorded = await backend.index_model_version(target)
@@ -125,13 +136,14 @@ async def switch_site(
         raise ReindexError(
             f"The index {target!r} was built with {recorded!r}, not {model_version!r}."
         )
+    # The new index was just written, so it is refreshed; the live one is read-only during a move.
     new_chunks = await backend.chunk_count(target)
-    live_chunks = await backend.chunk_count(live)
+    live_chunks = await backend.chunk_count(live, refresh=False)
     if new_chunks < live_chunks and not force:
         raise ReindexError(
             f"{target!r} holds {new_chunks} chunks, the live index {live!r} holds {live_chunks}: "
             "the copy is unfinished, or documents were added since. Run 'index reembed' again, or "
             "use --force to switch anyway."
         )
-    previous = await backend.switch_alias(site, target)
+    previous = await backend.switch_alias(site, target, previous=[live])
     return SwitchResult(previous, target, new_chunks)

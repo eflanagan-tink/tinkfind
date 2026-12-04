@@ -64,6 +64,17 @@ class EmbedderLoadError(ConfigError):
     """The model could not be loaded: a missing extra, path or cached file."""
 
 
+def version_for(max_seq_length: int) -> str:
+    """The ``model_version`` of an embedder with this token limit (see the module docstring)."""
+    suffix = "" if max_seq_length == DEFAULT_MAX_SEQ_LENGTH else f"-len{max_seq_length}"
+    return f"{_VERSION}{suffix}"
+
+
+def model_version_from_settings(settings: Settings) -> str:
+    """The ``model_version`` ``EMBEDDER=bge-m3`` would have, without building the embedder."""
+    return version_for(settings.embedder_max_seq_length)
+
+
 class Encoder(Protocol):
     """One forward pass: what the embedder needs from a loaded model."""
 
@@ -72,17 +83,21 @@ class Encoder(Protocol):
         ...
 
 
+# The defaults of the embedder settings are written once, in ``Settings``, and read from there.
+_D = Settings.model_fields
+
+
 @dataclass(frozen=True, slots=True)
 class BgeM3Config:
-    model: str = "BAAI/bge-m3"
-    revision: str | None = None
-    path: Path | None = None
-    cache_dir: Path | None = None
-    offline: bool = False
-    max_seq_length: int = DEFAULT_MAX_SEQ_LENGTH
-    query_max_seq_length: int = 128
-    batch_size: int = 16
-    threads: int | None = None
+    model: str = _D["embedder_model"].default
+    revision: str | None = _D["embedder_model_revision"].default
+    path: Path | None = _D["embedder_model_path"].default
+    cache_dir: Path | None = _D["embedder_cache_dir"].default
+    offline: bool = _D["embedder_offline"].default
+    max_seq_length: int = _D["embedder_max_seq_length"].default
+    query_max_seq_length: int = _D["embedder_query_max_seq_length"].default
+    batch_size: int = _D["embedder_batch_size"].default
+    threads: int | None = _D["embedder_threads"].default
 
     @classmethod
     def from_settings(cls, settings: Settings) -> BgeM3Config:
@@ -190,12 +205,7 @@ class BgeM3Embedder(Embedder):
         self._load_lock = threading.Lock()
         # One worker: see the module docstring. Threads start on the first submit.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bge-m3")
-        suffix = (
-            ""
-            if config.max_seq_length == DEFAULT_MAX_SEQ_LENGTH
-            else f"-len{config.max_seq_length}"
-        )
-        self.model_version = f"{_VERSION}{suffix}"
+        self.model_version = version_for(config.max_seq_length)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> BgeM3Embedder:
@@ -225,9 +235,6 @@ class BgeM3Embedder(Embedder):
 
     # --- embedding ---
 
-    def _encode(self, texts: list[str], max_length: int) -> list[list[float]]:
-        return self._encoder_loaded().encode(texts, max_length)
-
     async def embed(
         self,
         texts: Sequence[str],
@@ -244,17 +251,19 @@ class BgeM3Embedder(Embedder):
         # Texts of similar length share a batch: padding to the longest of 16 chunks is wasted
         # work on a CPU. The order of the result is restored below.
         order = sorted(range(len(items)), key=lambda i: len(items[i]))
-        vectors: list[list[float] | None] = [None] * len(items)
+        by_position: dict[int, list[float]] = {}
         loop = asyncio.get_running_loop()
         size = self._config.batch_size
         for start in range(0, len(order), size):
             positions = order[start : start + size]
             batch = [items[i] for i in positions]
             # One batch at a time: another caller's query can run between two batches.
-            encoded = await loop.run_in_executor(self._executor, self._encode, batch, max_length)
-            for position, vector in zip(positions, encoded, strict=True):
-                vectors[position] = vector
-        return [vector for vector in vectors if vector is not None]
+            encoded = await loop.run_in_executor(
+                self._executor, lambda batch=batch: self._encoder_loaded().encode(batch, max_length)
+            )
+            # strict: an encoder that returns too few vectors is an error, not a shorter result
+            by_position.update(zip(positions, encoded, strict=True))
+        return [by_position[position] for position in range(len(items))]
 
     async def aclose(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)

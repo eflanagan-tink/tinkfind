@@ -21,7 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from aisearch.models import (
     AnswerEvent,
@@ -365,3 +365,63 @@ class RateLimiter(Component):
         """Charge one request against *all* checks, atomically: if any rule is already at its
         limit, charge none and return a denial with the longest ``retry_after_seconds``
         among the exceeded rules. Counters expire with their window."""
+
+
+# --- Model change (optional capability of an IndexBackend) ---
+
+
+@runtime_checkable
+class Reindexable(Protocol):
+    """What :mod:`aisearch.reembed` needs from an index backend to move a site to another
+    embedding model: a new index beside the live one, a copy with new vectors, an atomic alias
+    switch. Not part of :class:`IndexBackend`: a backend that cannot do it simply does not have
+    these methods, and the ``index`` CLI commands check ``isinstance(backend, Reindexable)``."""
+
+    async def alias_indexes(self, site: SiteRef) -> list[str]:
+        """The concrete indexes the site's alias points at (empty when it does not exist)."""
+        ...
+
+    def index_for_model(self, site: SiteRef, model_version: str) -> str:
+        """The name of the site's index for one embedding model version."""
+        ...
+
+    async def index_model_version(self, index: str) -> str | None:
+        """The model version recorded in an index; ``None`` if the index does not exist."""
+        ...
+
+    async def chunk_count(self, index: str, *, refresh: bool = True) -> int:
+        """Chunks in an index; ``refresh`` makes writes of the last second count."""
+        ...
+
+    async def create_model_index(self, site: SiteRef, spec: IndexSpec) -> str:
+        """Create the site's index for ``spec`` *without* the alias, unless it exists with the
+        same model (a repeat is allowed). Returns its name."""
+        ...
+
+    def scan_chunks(
+        self, index: str, *, batch_size: int = 100
+    ) -> AsyncIterator[list[tuple[str, dict[str, Any]]]]:
+        """Every chunk of an index as ``(chunk id, stored source)``, in batches."""
+        ...
+
+    async def write_chunks(
+        self,
+        index: str,
+        rows: Sequence[tuple[str, dict[str, Any]]],
+        vectors: Sequence[Sequence[float]],
+        model_version: str,
+    ) -> None:
+        """Write scanned chunks into ``index`` with new vectors; same ids, so a repeat replaces."""
+        ...
+
+    async def switch_alias(
+        self, site: SiteRef, index: str, *, previous: Sequence[str] | None = None
+    ) -> list[str]:
+        """Point the alias at ``index`` and away from every other index, atomically. ``previous``
+        is the indexes the caller just read behind the alias (skips a second lookup). Returns the
+        indexes the alias pointed at before."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release connections (the caller that opened the backend closes it)."""
+        ...
