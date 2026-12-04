@@ -211,6 +211,44 @@ What it does and honours:
 
 The crawler tests run against a fixture site and a fake core served on 127.0.0.1; nothing else is fetched.
 
+## Drupal database connector
+
+Reads a Drupal site's public content straight from its database, for a site whose copy is available locally (the
+VIA Rail local ddev instance) and no CMS plugin exists yet. It is **read-only** and limited to content tables, published
+and anonymous-accessible translations: [`aisearch/connectors/DRUPAL_DB_NOTES.md`](aisearch/connectors/DRUPAL_DB_NOTES.md)
+lists the tables it reads, the ones it never touches, the counts found and the mapping choices.
+
+```bash
+cd core
+export DRUPAL_DB_PASSWORD=...                # never in the URL or an argument; ddev's local defaults are db / db
+export AISEARCH_SITE_KEY=aisk_...            # unless --dry-run
+# Look before pushing: JSONL, one canonical document per line (client content: keep it out of git)
+.venv/bin/python -m aisearch.cli drupal-import --site via-rail --base-url https://via-rail-website.ddev.site \
+    --db-url mysql://db@127.0.0.1:49160/db --dry-run /path/to/docs.jsonl
+# Push with a generation (like crawl), then complete it
+.venv/bin/python -m aisearch.cli drupal-import --site via-rail --base-url https://via-rail-website.ddev.site \
+    --db-url mysql://db@127.0.0.1:49160/db --core-url http://127.0.0.1:8000
+```
+
+Options: `--db-url` (or `DRUPAL_DB_URL`), `--db-password-env`, `--bundle` (repeat; default: every mapped type but `text` and
+`webform`), `--locale`, `--since`, `--batch-size`, `--generation`, `--max-error-ratio`, `--dry-run`. It reuses
+`aisearch/connectors/push.py`, so generations behave as for `crawl`: a full import completes its generation and deletes
+what it did not see; `--since`, a subset of `--bundle` or `--locale`, a dry run, or a failed read never complete. All
+reads happen before the first document is sent, in one read-only snapshot.
+
+- **Ids and URLs:** `{nid}:{langcode}`; base URL + `/{langcode}` + the path alias (or `/node/{nid}`).
+- **Body:** node fields plus the paragraph tree and reusable blocks in a fixed reading order, cleaned with the crawler's
+  HTML helper (`html_fragment_to_text`); Drupal tokens such as `[url:x]` and `{{x}}` are removed; text is never borrowed
+  from another language.
+- **`taxonomy`:** vocabulary id to term names in the translation's language. **`metadata`:** `nid` and `bundle`.
+- **Boundaries in code, not just by convention:** a read-only session that is verified, one `SELECT` per statement,
+  and an allow list of table names (`check_select_sql`), so users, sessions, webform submissions, logs, caches and
+  config cannot be read even by a coding mistake. Per-translation `status`, and `node_access` (an `all` grant for
+  anonymous visitors) decide what is sent. A new site or bundle adds an entry to `BUNDLE_SPECS`.
+- There is no registry switch: like the crawler, the command builds the connector.
+
+The tests use a Drupal-shaped SQLite in memory (`tests/test_drupal_db.py`); the real database is only used by hand.
+
 ## Observability
 
 `GET /metrics` (Prometheus text) exports, all with bounded labels (docs/hosting.md section 8.3):
@@ -340,7 +378,7 @@ rules: methods are `async`; build with `from_settings(settings)`; release in `ac
 | `Embedder` | `EMBEDDER` (`hashing`; `bge-m3` planned) | `aisearch/embedders/hashing.py` (done: deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
 | `Reranker` | `RERANKER` (`none`, `lexical`; `bge-reranker` planned) | `aisearch/rerankers/lexical.py` (done, stand-in), later `bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
 | `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
-| `SourceConnector` | no switch: the `crawl` command builds the connector (`SitemapConnector.from_settings` reads `CRAWLER_*`) | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
+| `SourceConnector` | no switch: the `crawl` command builds the connector (`SitemapConnector.from_settings` reads `CRAWLER_*`), and `drupal-import` builds `DrupalDbConnector` | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)); `aisearch/connectors/drupal_db.py` (done, see [Drupal database connector](#drupal-database-connector)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
 | `RateLimiter` | `RATE_LIMITER` (`memory`) | `aisearch/ratelimit/memory.py` (a Redis one later) | `hit(checks)` charges all checks atomically or none, returns the longest `Retry-After`; counters shared across API nodes in production; keys never hold a raw IP |
 
 The endpoints are in `aisearch/api/v1/documents.py`, `aisearch/api/v1/search.py` and `aisearch/api/v1/answer.py`;

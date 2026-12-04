@@ -22,6 +22,7 @@ dependencies = [
   "anthropic==2.17.0",
   "selectolax==1.0.2",  # HTML parsing for the crawler (Lexbor, no dependencies)
   "defusedxml==0.7.1",  # sitemap XML from untrusted sites
+  "PyMySQL==1.2.4",  # pure-Python MySQL driver: the read-only Drupal database connector
 ]
 
 [project.optional-dependencies]

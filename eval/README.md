@@ -18,6 +18,7 @@ Do not add a query, URL or id that was not written from the local instance's con
 | --- | --- |
 | `queries.jsonl` | One JSON record per line. |
 | `queries.schema.json` | JSON Schema (2020-12) for one record. |
+| `queries.draft.jsonl` | Draft rows written from the local instance's content (Drupal database dry-run), **pending project owner review**: marked `labelled_by` "claude (draft, pending owner review)" and `signed_off_by` "pending: project owner". Not read by the harness unless passed with `--queries`; replaces nothing until the owner approves and the rows move to `queries.jsonl`. |
 
 Validate before committing, for example `check-jsonschema --schemafile eval/queries.schema.json eval/queries.jsonl` (JSONL lines are validated one by one; use any validator that supports 2020-12). The harness does the same check with its own validator (`python -m aisearch.evals validate`, which `run` also performs first), so CI needs no extra library.
 
