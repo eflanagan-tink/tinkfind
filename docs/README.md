@@ -131,3 +131,6 @@ Known defects left open by the code review (each needs a design choice):
 - Tokens spent on an answer that times out or whose client disconnects are not counted against the daily budget or the cost metric (`core/aisearch/llm/claude.py`).
 - Two overlapping writes of the same document id can leave stale chunks searchable (`core/aisearch/backends/elasticsearch.py`).
 - Unhandled 500s reach the browser without CORS headers, so the widget cannot read them (`core/aisearch/api/problems.py`).
+- After `index switch-alias`, an API node not restarted with the new `EMBEDDER` keeps writing old-model vectors into the new index, because each process checks the index model once (`core/aisearch/backends/elasticsearch.py`). Until fixed: stop writes and restart every node.
+- The bge-m3 `model_version` does not include `EMBEDDER_MODEL` or its revision, so pointing it at other weights would mix vectors in one index (`core/aisearch/embedders/bge_m3.py`).
+- bge-m3 search eval on the draft queries (not approved): fr recall@5 0.80, MRR@10 0.67; en recall@5 0.75 (target 0.85), MRR@10 0.67. The 10 English misses are FAQ pages outranked by blog and destination pages.
