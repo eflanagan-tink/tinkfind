@@ -18,10 +18,10 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 
-from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
 from aisearch.config import Settings, load_settings
 from aisearch.db import create_tables, make_engine, make_session_factory, session_scope, utcnow
 from aisearch.errors import AppError, ConfigError
+from aisearch.interfaces import Reindexable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
 from aisearch.tenants.models import Tenant
 from aisearch.tenants.service import IssuedKey, TenantService
@@ -189,8 +189,8 @@ def key_revoke(ref: str, key_id: str) -> None:
         typer.echo(f"Revoked {key_id}.")
 
 
-def _index_site(ref: str) -> tuple[Settings, SiteRef, ElasticsearchIndexBackend]:
-    """The site and the Elasticsearch backend an ``index`` command works on."""
+def _index_site(ref: str) -> tuple[Settings, SiteRef, Reindexable]:
+    """The site and the index backend an ``index`` command works on."""
     from aisearch import registry
 
     with _service() as service:
@@ -200,15 +200,13 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, ElasticsearchIndexBackend]
             tenant.id, tenant.slug, f"{settings.index_prefix}-{tenant.slug}", tuple(tenant.locales)
         )
         backend = registry.create_index_backend(settings)
-    if not isinstance(backend, ElasticsearchIndexBackend):
+    if not isinstance(backend, Reindexable):
         raise _fail("The index commands need INDEX_BACKEND=elasticsearch.", 2)
     return settings, site, backend
 
 
 @asynccontextmanager
-async def _index_run(
-    backend: ElasticsearchIndexBackend, embedder: Embedder | None = None
-) -> AsyncIterator[None]:
+async def _index_run(backend: Reindexable, embedder: Embedder | None = None) -> AsyncIterator[None]:
     """An ``index`` command's work: a re-index error becomes a message and exit code 1, and the
     embedder (when there is one) and the backend are closed whatever happens."""
     from aisearch.reembed import ReindexError
@@ -293,11 +291,7 @@ def index_switch_alias(
     settings, site_ref, backend = _index_site(site)
 
     async def main() -> None:
-        version = model_version
-        if version is None:
-            embedder = registry.create_embedder(settings)  # not loaded: only its version is read
-            version = embedder.model_version
-            await embedder.aclose()
+        version = model_version or registry.embedder_model_version(settings)
         async with _index_run(backend):
             result = await switch_site(backend, site_ref, version, force=force)
         typer.echo(

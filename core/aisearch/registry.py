@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 
 from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
 from aisearch.config import CLAUDE_CODE_PROVIDER, Settings
-from aisearch.embedders.bge_m3 import BgeM3Embedder
+from aisearch.embedders.bge_m3 import BgeM3Embedder, model_version_from_settings
 from aisearch.embedders.hashing import HashingEmbedder
 from aisearch.errors import ConfigError
 from aisearch.interfaces import Embedder, IndexBackend, LLMProvider, RateLimiter, Reranker
@@ -34,6 +34,12 @@ EMBEDDERS: dict[str, Factory[Embedder]] = {
     "hashing": HashingEmbedder.from_settings,
     # bge-m3: the real model on CPU, dense only; needs the `ml` extra (a clear error without it)
     "bge-m3": BgeM3Embedder.from_settings,
+}
+# The model_version an embedder will have, read from settings without building it (building
+# bge-m3 needs the ml extra). A name missing here is built to ask it (see embedder_model_version).
+EMBEDDER_VERSIONS: dict[str, Factory[str]] = {
+    "hashing": lambda _settings: HashingEmbedder.model_version,
+    "bge-m3": model_version_from_settings,
 }
 RERANKERS: dict[str, Factory[Reranker | None]] = {
     "none": lambda _settings: None,  # no reranker: the core keeps the fused order
@@ -63,6 +69,12 @@ def create_index_backend(settings: Settings) -> IndexBackend:
 
 def create_embedder(settings: Settings) -> Embedder:
     return _create("embedder", EMBEDDERS, settings.embedder, settings)
+
+
+def embedder_model_version(settings: Settings) -> str:
+    """``model_version`` of the configured embedder, without loading a model."""
+    version = EMBEDDER_VERSIONS.get(settings.embedder)
+    return version(settings) if version else create_embedder(settings).model_version
 
 
 def create_reranker(settings: Settings) -> Reranker | None:

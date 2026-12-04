@@ -91,6 +91,19 @@ def index_name(alias: str, model_version: str) -> str:
     return f"{alias}-v{SCHEMA_VERSION}-{model_version}".lower()
 
 
+def _indexed(fields: dict[str, Any], vector: Sequence[float], model_version: str) -> dict[str, Any]:
+    """``fields`` (with ``locale``, ``title`` and ``text``) as indexed: the per-language copies
+    BM25 searches, the model version, and the vector rounded to 7 decimals."""
+    language = _language(fields["locale"])
+    return {
+        **fields,
+        f"title_{language}": fields["title"],
+        f"text_{language}": fields["text"],
+        "model_version": model_version,
+        "vector": [round(x, 7) for x in vector],
+    }
+
+
 def build_index_body(
     alias: str,
     spec: IndexSpec,
@@ -342,23 +355,36 @@ class ElasticsearchIndexBackend(IndexBackend):
                 self._check_existing(response.json(), spec)
                 self._ensured.add(key)
                 return
-            name = index_name(site.index_alias, spec.embedding_model_version)
-            created = await self._call(
-                "PUT",
-                f"/{name}",
-                body=build_index_body(
-                    site.index_alias, spec, shards=self._shards, replicas=self._replicas
-                ),
-                expected=(200, 400),
-            )
-            if created.status_code == 200:
-                log.info("index_created", index=name)
+            if await self._create_index(site, spec):
                 self._ensured.add(key)
                 return
-            if _error_type(created) != "resource_already_exists_exception":
-                log.error("index_error", status=400, error_type=_error_type(created))
-                raise UnavailableError("The search index failed to process the request.")
         raise UnavailableError("The search index could not be created.")
+
+    async def _create_index(
+        self, site: SiteRef, spec: IndexSpec, *, with_alias: bool = True
+    ) -> bool:
+        """Create ``<alias>-v1-<model version>``. ``False`` when it already exists (another node
+        won the race); any other refusal is an error."""
+        name = self.index_for_model(site, spec.embedding_model_version)
+        created = await self._call(
+            "PUT",
+            f"/{name}",
+            body=build_index_body(
+                site.index_alias,
+                spec,
+                shards=self._shards,
+                replicas=self._replicas,
+                with_alias=with_alias,
+            ),
+            expected=(200, 400),
+        )
+        if created.status_code == 200:
+            log.info("index_created", index=name)
+            return True
+        if _error_type(created) != "resource_already_exists_exception":
+            log.error("index_error", status=400, error_type=_error_type(created))
+            raise UnavailableError("The search index failed to process the request.")
+        return False
 
     @staticmethod
     def _check_existing(mappings: dict[str, Any], spec: IndexSpec) -> None:
@@ -458,25 +484,24 @@ class ElasticsearchIndexBackend(IndexBackend):
     def _source(
         chunk: Chunk, generation: str | None, written_at: str, count: int
     ) -> dict[str, Any]:
-        language = _language(chunk.locale)
-        source: dict[str, Any] = {
-            "doc_id": chunk.document_id,
-            "ordinal": chunk.ordinal,
-            "chunk_count": count,
-            "url": chunk.url,
-            "title": chunk.title,
-            "text": chunk.text,
-            f"title_{language}": chunk.title,
-            f"text_{language}": chunk.text,
-            "locale": chunk.locale,
-            "type": chunk.type,
-            "taxonomy": chunk.taxonomy,
-            "metadata": chunk.metadata,
-            "model_version": chunk.embedding_model_version,
-            "updated_at": _iso(chunk.updated_at),
-            "written_at": written_at,
-            "vector": [round(x, 7) for x in chunk.vector],
-        }
+        source = _indexed(
+            {
+                "doc_id": chunk.document_id,
+                "ordinal": chunk.ordinal,
+                "chunk_count": count,
+                "url": chunk.url,
+                "title": chunk.title,
+                "text": chunk.text,
+                "locale": chunk.locale,
+                "type": chunk.type,
+                "taxonomy": chunk.taxonomy,
+                "metadata": chunk.metadata,
+                "updated_at": _iso(chunk.updated_at),
+                "written_at": written_at,
+            },
+            chunk.vector,
+            chunk.embedding_model_version,
+        )
         if generation is not None:
             source["generation"] = generation
         return source
@@ -620,6 +645,11 @@ class ElasticsearchIndexBackend(IndexBackend):
     # --- model change: a new index beside the live one, then an alias switch ---
     # Not part of IndexBackend: another backend does its own version of this (see aisearch.reembed).
 
+    @staticmethod
+    def index_for_model(site: SiteRef, model_version: str) -> str:
+        """The name of the site's index for one embedding model version."""
+        return index_name(site.index_alias, model_version)
+
     async def alias_indexes(self, site: SiteRef) -> list[str]:
         """The concrete indexes the site's alias points at (empty when it does not exist)."""
         response = await self._call("GET", f"/_alias/{site.index_alias}", expected=(200, 404))
@@ -634,29 +664,22 @@ class ElasticsearchIndexBackend(IndexBackend):
         meta = next(iter(response.json().values())).get("mappings", {}).get("_meta", {})
         return meta.get("embedding_model_version")
 
-    async def chunk_count(self, index: str) -> int:
-        """Chunks in an index, including writes of the last second."""
-        await self._call("POST", f"/{index}/_refresh")
+    async def chunk_count(self, index: str, *, refresh: bool = True) -> int:
+        """Chunks in an index; ``refresh`` makes writes of the last second count."""
+        if refresh:
+            await self._call("POST", f"/{index}/_refresh")
         response = await self._call("GET", f"/{index}/_count")
         return int(response.json()["count"])
 
     async def create_model_index(self, site: SiteRef, spec: IndexSpec) -> str:
         """Create ``<alias>-v1-<model version>`` *without* the alias, unless it exists (then check
         it is of this model: re-running a copy is allowed). Returns its name."""
-        name = index_name(site.index_alias, spec.embedding_model_version)
+        name = self.index_for_model(site, spec.embedding_model_version)
         response = await self._call("GET", f"/{name}/_mapping", expected=(200, 404))
         if response.status_code == 200:
             self._check_existing(response.json(), spec)
-            return name
-        body = build_index_body(
-            site.index_alias, spec, shards=self._shards, replicas=self._replicas, with_alias=False
-        )
-        created = await self._call("PUT", f"/{name}", body=body, expected=(200, 400))
-        if created.status_code == 400 and (
-            _error_type(created) != "resource_already_exists_exception"
-        ):
-            raise UnavailableError("The search index failed to process the request.")
-        log.info("index_created", index=name)
+        else:
+            await self._create_index(site, spec, with_alias=False)
         return name
 
     async def scan_chunks(
@@ -692,24 +715,19 @@ class ElasticsearchIndexBackend(IndexBackend):
         new model version. Same ids, so repeating a write replaces and never duplicates."""
         actions: list[dict[str, Any]] = []
         for (chunk_id, stored), vector in zip(rows, vectors, strict=True):
-            language = _language(stored["locale"])
-            source = {
-                **stored,
-                f"title_{language}": stored["title"],
-                f"text_{language}": stored["text"],
-                "model_version": model_version,
-                "vector": [round(x, 7) for x in vector],
-            }
             actions.append({"index": {"_id": chunk_id}})
-            actions.append(source)
+            actions.append(_indexed(stored, vector, model_version))
         await self._bulk(index, actions, require_alias=False)
 
-    async def switch_alias(self, site: SiteRef, index: str) -> list[str]:
+    async def switch_alias(
+        self, site: SiteRef, index: str, *, previous: Sequence[str] | None = None
+    ) -> list[str]:
         """Point the site's alias at ``index`` and away from every other index, in one atomic
-        request: a search sees the old index or the new one, never neither. Returns the indexes
-        the alias pointed at before (kept, not deleted: they are the way back)."""
+        request: a search sees the old index or the new one, never neither. ``previous`` is what
+        the caller just read behind the alias (none: it is read here). Returns the indexes the
+        alias pointed at before (kept, not deleted: they are the way back)."""
         alias = site.index_alias
-        previous = await self.alias_indexes(site)
+        previous = list(previous) if previous is not None else await self.alias_indexes(site)
         actions: list[dict[str, Any]] = [
             {"remove": {"index": name, "alias": alias}} for name in previous if name != index
         ]
