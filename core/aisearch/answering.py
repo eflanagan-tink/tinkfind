@@ -196,16 +196,7 @@ async def _llm_events(prepared: PreparedAnswer, run: _Run) -> AsyncIterator[SseE
     assert prepared.llm_query is not None
     llm = services.llm
     # A provider may declare its own deadlines (the claude-code provider's CLI starts slowly).
-    first_token_limit = (
-        settings.llm_first_token_timeout_seconds
-        if llm.first_token_timeout_seconds is None
-        else llm.first_token_timeout_seconds
-    )
-    total_limit = (
-        settings.llm_total_timeout_seconds
-        if llm.total_timeout_seconds is None
-        else llm.total_timeout_seconds
-    )
+    first_token_limit, total_limit = llm.deadlines(settings)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + total_limit
     hits = {hit.id: hit for hit in prepared.hits}

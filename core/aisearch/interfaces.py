@@ -305,6 +305,18 @@ class LLMProvider(Component):
     total_timeout_seconds: float | None = None
     # False when usage is not billed per token (a flat plan): tokens are still recorded, cost is 0.
     bills_per_token: bool = True
+    # True for a provider that runs on a personal login: refused anywhere but APP_ENV=local, at
+    # startup and when it is built (aisearch.config.require_local_provider).
+    local_only: bool = False
+
+    def deadlines(self, settings: Settings) -> tuple[float, float]:
+        """``(first_token, total)`` seconds the core waits: the provider's own, else the global."""
+        first = self.first_token_timeout_seconds
+        total = self.total_timeout_seconds
+        return (
+            settings.llm_first_token_timeout_seconds if first is None else first,
+            settings.llm_total_timeout_seconds if total is None else total,
+        )
 
     def available(self) -> bool:
         """Whether a call can possibly work, decided without I/O (for example: credentials

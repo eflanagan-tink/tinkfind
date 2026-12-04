@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
-from aisearch.config import CLAUDE_CODE_PROVIDER, Settings
+from aisearch.config import Settings, require_local_provider
 from aisearch.embedders.bge_m3 import BgeM3Embedder
 from aisearch.embedders.hashing import HashingEmbedder
 from aisearch.errors import ConfigError
@@ -43,7 +43,7 @@ RERANKERS: dict[str, Factory[Reranker | None]] = {
 LLM_PROVIDERS: dict[str, Factory[LLMProvider]] = {
     "stub": StubLLMProvider.from_settings,
     "claude": ClaudeProvider.from_settings,
-    CLAUDE_CODE_PROVIDER: ClaudeCodeProvider.from_settings,  # APP_ENV=local only
+    "claude-code": ClaudeCodeProvider.from_settings,  # local_only: APP_ENV=local
 }
 RATE_LIMITERS: dict[str, Factory[RateLimiter]] = {
     "memory": InMemoryRateLimiter.from_settings,
@@ -69,7 +69,17 @@ def create_reranker(settings: Settings) -> Reranker | None:
     return _create("reranker", RERANKERS, settings.reranker, settings)
 
 
+def check_llm_provider_allowed(settings: Settings) -> None:
+    """Refuse a ``local_only`` provider (read from its class) outside ``APP_ENV=local``. An
+    unknown name is left to :func:`create_llm_provider`, which lists the available ones."""
+    factory = LLM_PROVIDERS.get(settings.llm_provider)
+    provider_class = getattr(factory, "__self__", None)  # a bound ``from_settings``
+    if getattr(provider_class, "local_only", False):
+        require_local_provider(settings)
+
+
 def create_llm_provider(settings: Settings) -> LLMProvider:
+    check_llm_provider_allowed(settings)
     return _create("llm_provider", LLM_PROVIDERS, settings.llm_provider, settings)
 
 

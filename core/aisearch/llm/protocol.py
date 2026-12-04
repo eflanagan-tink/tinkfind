@@ -26,7 +26,7 @@ marker is held back until it is complete. Nothing here does I/O.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from aisearch.interfaces import LLMOutputRejectedError
 from aisearch.llm.prompt import GROUPS_MARKER, NO_ANSWER_MARKER, SUMMARY_MARKER
@@ -36,6 +36,7 @@ from aisearch.models import (
     AnswerEvent,
     AnswerGroupEvent,
     AnswerSummaryDeltaEvent,
+    AnswerUsageEvent,
     Passage,
 )
 
@@ -170,3 +171,44 @@ class AnswerStreamParser:
             self.summary_chars += len(body)
             events.append(AnswerSummaryDeltaEvent(text=body))
         events.extend(new_citations)
+
+
+def usage_event(*, fresh: int, cache_read: int, cache_write: int, output: int) -> AnswerUsageEvent:
+    """The usage of one call: input tokens are the fresh ones plus both cache counts."""
+    return AnswerUsageEvent(
+        tokens_in=fresh + cache_read + cache_write,
+        tokens_out=output,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
+
+
+def finish_stream(
+    parser: AnswerStreamParser,
+    usage: AnswerUsageEvent,
+    stop_reason: str | None,
+    *,
+    fallback_text: str = "",
+) -> Iterator[AnswerEvent]:
+    """The end of an answer, shared by the providers: what is yielded after the last delta.
+
+    A refusal or a cut-off is :class:`LLMOutputRejectedError`, and so is output outside the
+    protocol; the usage is yielded before each raise so the call is still accounted for.
+    ``fallback_text`` is the complete message of a call that did not stream; it is fed to the
+    parser first.
+    """
+    if stop_reason == "refusal":
+        yield usage
+        raise LLMOutputRejectedError("The model declined the request.")
+    if stop_reason == "max_tokens":
+        yield usage
+        raise LLMOutputRejectedError("The answer was cut off at the output cap.")
+    if fallback_text:
+        yield from parser.feed(fallback_text)
+    try:
+        tail = parser.finish()
+    except LLMOutputRejectedError:
+        yield usage
+        raise
+    yield from tail
+    yield usage
