@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping
 
 from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
 from aisearch.config import Settings
+from aisearch.embedders.bge_m3 import BgeM3Embedder
 from aisearch.embedders.hashing import HashingEmbedder
 from aisearch.errors import ConfigError
 from aisearch.interfaces import Embedder, IndexBackend, LLMProvider, RateLimiter, Reranker
@@ -30,6 +31,8 @@ INDEX_BACKENDS: dict[str, Factory[IndexBackend]] = {
 EMBEDDERS: dict[str, Factory[Embedder]] = {
     # hashing: deterministic, no model download; for tests and local runs
     "hashing": HashingEmbedder.from_settings,
+    # bge-m3: the real model on CPU, dense only; needs the `ml` extra (a clear error without it)
+    "bge-m3": BgeM3Embedder.from_settings,
 }
 RERANKERS: dict[str, Factory[Reranker | None]] = {
     "none": lambda _settings: None,  # no reranker: the core keeps the fused order

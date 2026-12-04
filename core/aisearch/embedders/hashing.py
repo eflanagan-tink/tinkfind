@@ -1,9 +1,9 @@
 """Interim embedder: deterministic feature hashing. **A stand-in, not a semantic model.**
 
-ADR-0002 ("Interim stand-ins") selects bge-m3 as the real embedder, but model downloads are not
-approved yet. This class lets ingestion, the index mapping, hybrid retrieval and the tests run
-end to end without one. It has the right *shape* (1024 dimensions, L2-normalised, cosine) and
-none of the *meaning*:
+ADR-0002 selects bge-m3 as the real embedder (:mod:`aisearch.embedders.bge_m3`, needs the ``ml``
+extra and a 2.3 GB model). This class lets ingestion, the index mapping, hybrid retrieval and the
+tests run end to end without one. It has the right *shape* (1024 dimensions, L2-normalised, cosine)
+and none of the *meaning*:
 
 * It captures lexical similarity only: shared words, word pairs and character 3 to 5-grams
   (so "billet" is near "billets"). It does not know that "remboursement" and "refund" are
@@ -11,7 +11,8 @@ none of the *meaning*:
 * Evaluation numbers measured with it are not representative and say nothing about bge-m3
   versus multilingual-e5-large (ADR-0002).
 * Vectors are **not comparable** with any other model's. Switching to bge-m3 means re-embedding
-  into a new index and switching the alias; ``model_version`` is stored on every chunk and
+  into a new index and switching the alias (CLI ``index reembed``, ``index switch-alias``);
+  ``model_version`` is stored on every chunk and
   checked by the index backend so the two can never mix.
 
 How it works: text is accent-folded and lowercased, stop words are dropped, and three kinds of

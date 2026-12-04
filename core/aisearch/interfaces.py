@@ -219,6 +219,10 @@ class Embedder(Component):
     model_version: str
     dimensions: int
 
+    async def warmup(self) -> None:
+        """Load what is expensive (a model) now, off the event loop, so the first request does
+        not pay for it. Raise if it cannot be loaded: the app then refuses to start."""
+
     @abstractmethod
     async def embed(
         self,
