@@ -136,9 +136,9 @@ async def switch_site(
         raise ReindexError(
             f"The index {target!r} was built with {recorded!r}, not {model_version!r}."
         )
-    # The new index was just written, so it is refreshed; the live one is read-only during a move.
+    # Both are refreshed: a write to the live index just before the switch must count.
     new_chunks = await backend.chunk_count(target)
-    live_chunks = await backend.chunk_count(live, refresh=False)
+    live_chunks = await backend.chunk_count(live)
     if new_chunks < live_chunks and not force:
         raise ReindexError(
             f"{target!r} holds {new_chunks} chunks, the live index {live!r} holds {live_chunks}: "

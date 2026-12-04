@@ -401,7 +401,7 @@ class Reindexable(Protocol):
         """The model version recorded in an index; ``None`` if the index does not exist."""
         ...
 
-    async def chunk_count(self, index: str, *, refresh: bool = True) -> int:
+    async def chunk_count(self, index: str) -> int:
         """Chunks in an index; ``refresh`` makes writes of the last second count."""
         ...
 

@@ -664,10 +664,9 @@ class ElasticsearchIndexBackend(IndexBackend):
         meta = next(iter(response.json().values())).get("mappings", {}).get("_meta", {})
         return meta.get("embedding_model_version")
 
-    async def chunk_count(self, index: str, *, refresh: bool = True) -> int:
-        """Chunks in an index; ``refresh`` makes writes of the last second count."""
-        if refresh:
-            await self._call("POST", f"/{index}/_refresh")
+    async def chunk_count(self, index: str) -> int:
+        """Chunks in an index, after a refresh so that writes of the last second count."""
+        await self._call("POST", f"/{index}/_refresh")
         response = await self._call("GET", f"/{index}/_count")
         return int(response.json()["count"])
 
