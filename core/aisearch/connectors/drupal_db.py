@@ -24,19 +24,19 @@ is :mod:`aisearch.connectors.push`.
 from __future__ import annotations
 
 import asyncio
-import html
 import re
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
-from aisearch.connectors.sitemap import RunReport
+from aisearch.connectors.base import RunReport
 from aisearch.errors import ConfigError
-from aisearch.extract.html import MAX_BODY, MAX_TITLE, html_fragment_to_text
+from aisearch.extract.html import MAX_TITLE, html_fragment_to_text, same_text, truncate_body
 from aisearch.extract.urls import normalize_url
+from aisearch.ingestion.clean import clean_title
 from aisearch.interfaces import SourceConnector
 from aisearch.logconfig import get_logger
 from aisearch.models import SUPPORTED_LOCALES, DependencyStatus, Document, SiteRef
@@ -332,18 +332,14 @@ class _Content:
     def __init__(self, db: DrupalDatabase, config: DrupalDbConfig, since: datetime | None) -> None:
         self.db = db
         self.config = config
-        self.locales = tuple(config.locales)
-        self.bundles = tuple(config.bundles)
         self.since = since
-        marks, params = _in(self.bundles)
-        self._bundle_sql = (marks, params)
 
     # nodes
     def candidates(self) -> tuple[list[tuple[int, str, str, str, int]], int]:
         """Published translations in scope as ``(nid, bundle, langcode, title, changed)``, and
         how many translations in scope are unpublished (for the report)."""
-        bundle_marks, bundle_params = self._bundle_sql
-        lang_marks, lang_params = _in(self.locales)
+        bundle_marks, bundle_params = _in(self.config.bundles)
+        lang_marks, lang_params = _in(self.config.locales)
         # Only "%s" placeholders and constant identifiers are interpolated, never a value.
         scope = f"type IN ({bundle_marks}) AND langcode IN ({lang_marks})"
         params = [*bundle_params, *lang_params]
@@ -360,7 +356,7 @@ class _Content:
         return [tuple(r) for r in rows], int(unpublished[0][0])
 
     def node_default_langs(self) -> dict[int, str]:
-        marks, params = self._bundle_sql
+        marks, params = _in(self.config.bundles)
         rows = self.db.select(
             "SELECT nid, langcode FROM node_field_data "  # noqa: S608
             f"WHERE default_langcode = 1 AND type IN ({marks})",
@@ -373,7 +369,7 @@ class _Content:
         a view grant (realm ``all``, gid 0) on that translation? Drupal's rule: a translation with
         grant rows of its own uses them, else the fallback rows; the nid-0 ``all`` row is the
         default grant of a site with no access module and opens everything."""
-        marks, params = self._bundle_sql
+        marks, params = _in(self.config.bundles)
         rows = self.db.select(
             "SELECT nid, langcode, fallback, realm, gid, grant_view FROM node_access "  # noqa: S608
             "WHERE nid = 0 OR nid IN "
@@ -412,27 +408,33 @@ class _Content:
 
     # fields
     def _field(
-        self, table: str, columns: Sequence[str], where: str, params: Sequence[Any]
-    ) -> list[Any]:
+        self, table: str, column: str, where: str, params: Sequence[Any]
+    ) -> list[tuple[Any, ...]]:
         return self.db.select(
-            f"SELECT entity_id, langcode, delta, {', '.join(columns)} FROM {table} "  # noqa: S608
+            f"SELECT entity_id, langcode, delta, {column} FROM {table} "  # noqa: S608
             f"WHERE deleted = 0 AND {where}",
             params,
         )
 
-    def node_values(self, field: str, *, ref: bool = False) -> dict[int, ByLang]:
-        """Rows of a node field of the bundles in scope: strict per language for text, all
-        languages for references (they are structure and often untranslated)."""
-        table = f"node__{field}"
+    def values(
+        self, entity: Literal["node", "paragraph"], field: str, *, ref: bool = False
+    ) -> dict[int, ByLang]:
+        """Rows of a node field (of the bundles in scope) or of a paragraph field: strict per
+        language for text, all languages for references (they are structure and often
+        untranslated)."""
         column = f"{field}_target_id" if ref else f"{field}_value"
-        marks, params = self._bundle_sql
-        where, query_params = f"bundle IN ({marks})", list(params)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if entity == "node":
+            marks, bundle_params = _in(self.config.bundles)
+            clauses.append(f"bundle IN ({marks})")
+            params += bundle_params
         if not ref:
-            lang_marks, lang_params = _in(self.locales)
-            where += f" AND langcode IN ({lang_marks})"
-            query_params += lang_params
-        rows = self._field(table, [column], where, query_params)
-        return _group(rows)
+            marks, lang_params = _in(self.config.locales)
+            clauses.append(f"langcode IN ({marks})")
+            params += lang_params
+        where = " AND ".join(clauses) or "1 = 1"
+        return _group(self._field(f"{entity}__{field}", column, where, params))
 
     def paragraph_meta(self) -> tuple[dict[tuple[int, str], tuple[str, int]], dict[int, str]]:
         """``(id, langcode) -> (type, status)`` and each paragraph's default langcode."""
@@ -447,22 +449,14 @@ class _Content:
                 default[int(pid)] = lang
         return meta, default
 
-    def paragraph_values(self, field: str, *, ref: bool = False) -> dict[int, ByLang]:
-        column = f"{field}_target_id" if ref else f"{field}_value"
-        where, params = "1 = 1", []
-        if not ref:
-            marks, params = _in(self.locales)
-            where = f"langcode IN ({marks})"
-        return _group(self._field(f"paragraph__{field}", [column], where, params))
-
     def paragraph_flags(self) -> set[tuple[int, str]]:
         """Paragraphs the editors marked unpublished (``field_unpublished`` = 1)."""
-        rows = self._field("paragraph__field_unpublished", ["field_unpublished_value"], "1 = 1", [])
+        rows = self._field("paragraph__field_unpublished", "field_unpublished_value", "1 = 1", [])
         return {(int(pid), lang) for pid, lang, _delta, value in rows if int(value) == 1}
 
     def block_bodies(self) -> dict[tuple[int, str], str]:
         """Body of each published reusable block translation."""
-        marks, params = _in(self.locales)
+        marks, params = _in(self.config.locales)
         published = {
             (int(i), lang)
             for i, lang in self.db.select(
@@ -471,7 +465,7 @@ class _Content:
                 params,
             )
         }
-        rows = self._field("block_content__body", ["body_value"], f"langcode IN ({marks})", params)
+        rows = self._field("block_content__body", "body_value", f"langcode IN ({marks})", params)
         return {
             (int(pid), lang): value
             for pid, lang, _delta, value in rows
@@ -517,12 +511,7 @@ def clean_field_text(value: str | None) -> str:
     Drupal tokens and template placeholders removed (they are unrendered syntax)."""
     if not value:
         return ""
-    text = html_fragment_to_text(value)
-    if _CMS_TOKEN.search(text):
-        text = _CMS_TOKEN.sub("", text)
-        text = "\n".join(" ".join(line.split()) for line in text.split("\n"))
-        text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return text
+    return html_fragment_to_text(_CMS_TOKEN.sub("", value))
 
 
 def _drop_contained(blocks: Sequence[str]) -> list[str]:
@@ -530,6 +519,8 @@ def _drop_contained(blocks: Sequence[str]) -> list[str]:
     summary of a field that the full field also holds). Only for a node's own fields: inside a
     paragraph tree a short block that happens to occur in a longer one is still content."""
     texts = [b.strip() for b in blocks if b and b.strip()]
+    if len(texts) < 2:
+        return texts
     return [
         t
         for i, t in enumerate(texts)
@@ -545,11 +536,9 @@ def _blocks_to_body(blocks: Sequence[str], title: str) -> str:
             kept.append(block)
     body = "\n\n".join(kept)
     first, _, rest = body.partition("\n\n")
-    if squash(first).casefold() == squash(title).casefold():
+    if same_text(first, title):
         body = rest.strip()  # the title is sent separately
-    if len(body) > MAX_BODY:
-        body = body[:MAX_BODY].rsplit("\n", 1)[0].rstrip() or body[:MAX_BODY]
-    return body
+    return truncate_body(body)
 
 
 # --- The connector ---
@@ -599,33 +588,22 @@ class DrupalDbConnector(SourceConnector):
             yield document
 
     def _build(self, since: datetime | None, site_locales: Sequence[str] = ()) -> list[Document]:
-        config = self.config
-        if not config.is_complete(site_locales):
+        if not self.config.is_complete(site_locales):
             self.report.incomplete.append("restricted_to_bundles_or_locales")
         db = GuardedDatabase(self._connect())
         try:
-            return self._documents(db, config, since)
+            return self._documents(db, since)
         finally:
             db.close()
 
-    def _documents(
-        self, db: DrupalDatabase, config: DrupalDbConfig, since: datetime | None
-    ) -> list[Document]:
+    def _documents(self, db: DrupalDatabase, since: datetime | None) -> list[Document]:
         report = self.report
-        content = _Content(db, config, since)
+        content = _Content(db, self.config, since)
         nodes, unpublished = content.candidates()
         report.counts["skipped_unpublished"] = unpublished
         viewable = content.anonymous_viewable()
-        aliases = content.aliases()
         default_langs = content.node_default_langs()
-        terms = content.terms()
-        node_text = self._node_text_tables(content)
-        node_refs = {
-            field: content.node_values(field, ref=True)
-            for field in sorted({f for b in config.bundles for f in BUNDLE_SPECS[b].paragraphs})
-        }
-        taxonomy_refs = {f: content.node_values(f, ref=True) for f in TAXONOMY_FIELDS}
-        paragraphs = _Paragraphs(content)
+        run = _Run.load(content)
 
         documents: list[Document] = []
         for nid, bundle, lang, title, changed in nodes:
@@ -635,16 +613,7 @@ class DrupalDbConnector(SourceConnector):
                 continue
             try:
                 document = self._document(
-                    config,
-                    BUNDLE_SPECS[bundle],
-                    (nid, bundle, lang, title, changed),
-                    node_text,
-                    node_refs,
-                    taxonomy_refs,
-                    paragraphs,
-                    aliases,
-                    terms,
-                    default_langs.get(nid),
+                    run, (nid, bundle, lang, title, changed), default_langs.get(nid)
                 )
             except ValueError:  # the document failed the contract's own validation
                 report.counts["skipped_invalid"] += 1
@@ -662,31 +631,15 @@ class DrupalDbConnector(SourceConnector):
             documents.append(document)
         return documents
 
-    @staticmethod
-    def _node_text_tables(content: _Content) -> dict[str, dict[int, ByLang]]:
-        fields: set[str] = set()
-        for bundle in content.bundles:
-            for entry in BUNDLE_SPECS[bundle].text:
-                fields.update((entry,) if isinstance(entry, str) else entry)
-        return {field: content.node_values(field) for field in sorted(fields)}
-
     def _document(
-        self,
-        config: DrupalDbConfig,
-        spec: BundleSpec,
-        node: tuple[int, str, str, str, int],
-        node_text: dict[str, dict[int, ByLang]],
-        node_refs: dict[str, dict[int, ByLang]],
-        taxonomy_refs: dict[str, dict[int, ByLang]],
-        paragraphs: _Paragraphs,
-        aliases: dict[tuple[int, str], str],
-        terms: dict[tuple[int, str], tuple[str, str]],
-        default_lang: str | None,
+        self, run: _Run, node: tuple[int, str, str, str, int], default_lang: str | None
     ) -> Document | None:
         nid, bundle, lang, raw_title, changed = node
-        title = squash(html.unescape(raw_title or ""))[:MAX_TITLE]
+        spec = BUNDLE_SPECS[bundle]
+        title = clean_title(raw_title or "")[:MAX_TITLE]
         if not title:
             return None
+        node_text = run.node_text
         blocks: list[str] = []
         for entry in spec.text:
             if isinstance(entry, str):
@@ -702,31 +655,28 @@ class DrupalDbConnector(SourceConnector):
                 blocks.append(", ".join(p for p in parts if p))
         blocks = _drop_contained(blocks)  # a short answer repeated inside the long one
         for field in spec.paragraphs:
-            for pid in _pick(node_refs[field].get(nid), lang, default_lang):
-                blocks += paragraphs.texts(int(pid), lang)
+            for pid in _pick(run.node_refs[field].get(nid), lang, default_lang):
+                blocks += run.paragraphs.texts(int(pid), lang)
         body = _blocks_to_body(blocks, title)
         if not body:
             return None
         return Document(
             id=f"{nid}:{lang}",
-            url=self._url(config, nid, lang, aliases),
+            url=self._url(nid, lang, run.aliases),
             title=title,
             body=body,
             locale=lang,  # type: ignore[arg-type] - validated against the contract by Document
             type=bundle,
-            taxonomy=_taxonomy(nid, lang, default_lang, taxonomy_refs, terms),
+            taxonomy=_taxonomy(nid, lang, default_lang, run.taxonomy_refs, run.terms),
             access="public",
             updated_at=datetime.fromtimestamp(int(changed or 0), UTC),
             metadata={"nid": nid, "bundle": bundle},
         )
 
-    @staticmethod
-    def _url(
-        config: DrupalDbConfig, nid: int, lang: str, aliases: dict[tuple[int, str], str]
-    ) -> str:
+    def _url(self, nid: int, lang: str, aliases: dict[tuple[int, str], str]) -> str:
         """Base URL + ``/{langcode}`` + the alias of the translation (a language-neutral alias if
         it has none of its own), else ``/node/{nid}``."""
-        base = config.base_url.rstrip("/")
+        base = self.config.base_url.rstrip("/")
         alias = aliases.get((nid, lang)) or aliases.get((nid, "und")) or aliases.get((nid, "zxx"))
         path = quote(alias, safe="/%:@!$&'()*+,;=-._~") if alias else f"/node/{nid}"
         url = f"{base}/{lang}{path}"
@@ -765,15 +715,48 @@ def _taxonomy(
     return dict(list(out.items())[:20]) or None
 
 
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """Everything one run reads besides the node rows, indexed for building the documents."""
+
+    node_text: dict[str, dict[int, ByLang]]  # text field -> values
+    node_refs: dict[str, dict[int, ByLang]]  # paragraph reference field -> ids
+    taxonomy_refs: dict[str, dict[int, ByLang]]  # term reference field -> ids
+    paragraphs: _Paragraphs
+    aliases: dict[tuple[int, str], str]
+    terms: dict[tuple[int, str], tuple[str, str]]
+
+    @classmethod
+    def load(cls, content: _Content) -> _Run:
+        specs = [BUNDLE_SPECS[b] for b in content.config.bundles]
+        text_fields = {
+            field
+            for spec in specs
+            for entry in spec.text
+            for field in ((entry,) if isinstance(entry, str) else entry)
+        }
+        ref_fields = {field for spec in specs for field in spec.paragraphs}
+        return cls(
+            node_text={f: content.values("node", f) for f in sorted(text_fields)},
+            node_refs={f: content.values("node", f, ref=True) for f in sorted(ref_fields)},
+            taxonomy_refs={f: content.values("node", f, ref=True) for f in TAXONOMY_FIELDS},
+            paragraphs=_Paragraphs(content),
+            aliases=content.aliases(),
+            terms=content.terms(),
+        )
+
+
 class _Paragraphs:
     """The paragraph tree, read once and walked per node in a fixed reading order."""
 
     def __init__(self, content: _Content) -> None:
         self.meta, self.default_lang = content.paragraph_meta()
         self.hidden = content.paragraph_flags()
-        self.text = {f: content.paragraph_values(f) for f in PARAGRAPH_TEXT_FIELDS}
-        self.children = {f: content.paragraph_values(f, ref=True) for f in PARAGRAPH_CHILD_FIELDS}
-        self.blocks = content.paragraph_values(PARAGRAPH_BLOCK_FIELD, ref=True)
+        self.text = {f: content.values("paragraph", f) for f in PARAGRAPH_TEXT_FIELDS}
+        self.children = {
+            f: content.values("paragraph", f, ref=True) for f in PARAGRAPH_CHILD_FIELDS
+        }
+        self.blocks = content.values("paragraph", PARAGRAPH_BLOCK_FIELD, ref=True)
         self.block_body = content.block_bodies()
         self._memo: dict[tuple[int, str], list[str]] = {}
 

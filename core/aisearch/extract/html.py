@@ -405,11 +405,15 @@ def render_body(
     renderer.walk(root, "p", 0)
     renderer.flush("p")
     tokens = renderer.tokens
-    if title and tokens and tokens[0][0] == "h1" and _same(tokens[0][1], title):
+    if title and tokens and tokens[0][0] == "h1" and same_text(tokens[0][1], title):
         tokens = tokens[1:]
-    text = _join(tokens)
+    return truncate_body(_join(tokens))
+
+
+def truncate_body(text: str) -> str:
+    """``text`` cut to :data:`MAX_BODY` characters, at the last line break when there is one."""
     if len(text) > MAX_BODY:
-        text = text[:MAX_BODY].rsplit("\n", 1)[0].rstrip() or text[:MAX_BODY]
+        return text[:MAX_BODY].rsplit("\n", 1)[0].rstrip() or text[:MAX_BODY]
     return text
 
 
@@ -424,7 +428,9 @@ def html_fragment_to_text(fragment: str) -> str:
     return render_body(parser.body)
 
 
-def _same(a: str, b: str) -> bool:
+def same_text(a: str, b: str) -> bool:
+    """Whether two strings are the same text apart from case and whitespace (a body's first
+    block that only repeats the title)."""
     return squash(a).casefold() == squash(b).casefold()
 
 

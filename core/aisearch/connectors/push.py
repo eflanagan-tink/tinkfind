@@ -18,18 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import httpx
 
-from aisearch.connectors.sitemap import RunReport
+from aisearch.connectors.base import ReportingConnector
 from aisearch.db import utcnow
 from aisearch.logconfig import get_logger
-from aisearch.models import Document, SiteRef
+from aisearch.models import SiteRef
 from aisearch.net import backoff_delay, retry_after_seconds
 
 log = get_logger(__name__)
@@ -37,17 +36,6 @@ log = get_logger(__name__)
 MAX_BATCH_DOCUMENTS = 500  # openapi.yaml: BulkRequest.documents maxItems
 MAX_BATCH_BYTES = 8 * 1024 * 1024  # the core refuses bodies over 16 MiB; stay well under
 _RETRY_STATUSES = frozenset({429}) | frozenset(range(500, 600))
-
-
-class ReportingConnector(Protocol):
-    """What a push needs of a source connector: its documents, and a report of the last run
-    (the sitemap crawler and the Drupal database connector both have one)."""
-
-    report: RunReport
-
-    def iter_documents(
-        self, site: SiteRef, *, since: datetime | None = None
-    ) -> AsyncIterator[Document]: ...
 
 
 class CoreError(Exception):
