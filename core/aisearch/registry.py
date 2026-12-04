@@ -13,11 +13,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from aisearch.backends.elasticsearch import ElasticsearchIndexBackend
-from aisearch.config import Settings
+from aisearch.config import CLAUDE_CODE_PROVIDER, Settings
 from aisearch.embedders.hashing import HashingEmbedder
 from aisearch.errors import ConfigError
 from aisearch.interfaces import Embedder, IndexBackend, LLMProvider, RateLimiter, Reranker
 from aisearch.llm.claude import ClaudeProvider
+from aisearch.llm.claude_code import ClaudeCodeProvider
 from aisearch.llm.stub import StubLLMProvider
 from aisearch.ratelimit.memory import InMemoryRateLimiter
 from aisearch.rerankers.lexical import LexicalReranker
@@ -39,6 +40,7 @@ RERANKERS: dict[str, Factory[Reranker | None]] = {
 LLM_PROVIDERS: dict[str, Factory[LLMProvider]] = {
     "stub": StubLLMProvider.from_settings,
     "claude": ClaudeProvider.from_settings,
+    CLAUDE_CODE_PROVIDER: ClaudeCodeProvider.from_settings,  # APP_ENV=local only
 }
 RATE_LIMITERS: dict[str, Factory[RateLimiter]] = {
     "memory": InMemoryRateLimiter.from_settings,

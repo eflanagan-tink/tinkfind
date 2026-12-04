@@ -295,6 +295,12 @@ class LLMProvider(Component):
     name: str  # e.g. "stub", "claude"
     model: str  # model identifier reported in logs and health
     prompt_version: str | None = None  # logged with every answer, None when there is no prompt
+    # Deadlines the core applies to one answer. None: the global LLM_FIRST_TOKEN_TIMEOUT_SECONDS
+    # and LLM_TOTAL_TIMEOUT_SECONDS. A provider with a slower start-up declares its own.
+    first_token_timeout_seconds: float | None = None
+    total_timeout_seconds: float | None = None
+    # False when usage is not billed per token (a flat plan): tokens are still recorded, cost is 0.
+    bills_per_token: bool = True
 
     def available(self) -> bool:
         """Whether a call can possibly work, decided without I/O (for example: credentials

@@ -50,14 +50,16 @@ Environment variables, or `../.env` (repo root, shared with docker compose) then
 | `APP_ENV` | `local` | `local`, `int`, `qa`, `pp`, `prod`. Outside `local` the app **refuses to start** unless `ADMIN_PASSWORD` is set and is not `admin` |
 | `DATABASE_URL` | `sqlite:///./aisearch.db` | Tenant and key store (SQLAlchemy URL; MariaDB later) |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | `admin`, `admin` (local only) | The one admin account |
-| `INDEX_BACKEND`, `EMBEDDER` (`hashing`), `RERANKER` (`none`, `lexical`), `LLM_PROVIDER`, `RATE_LIMITER` | `elasticsearch`, `hashing`, `none`, `stub`, `memory` | Implementation to use, by name (an unknown name stops the start and lists the available ones) |
+| `INDEX_BACKEND`, `EMBEDDER` (`hashing`), `RERANKER` (`none`, `lexical`), `LLM_PROVIDER` (`stub`, `claude`, `claude-code`), `RATE_LIMITER` | `elasticsearch`, `hashing`, `none`, `stub`, `memory` | Implementation to use, by name (an unknown name stops the start and lists the available ones) |
 | `ELASTICSEARCH_URL`, `ELASTICSEARCH_USERNAME`, `ELASTICSEARCH_PASSWORD` | local ES | Elasticsearch access |
 | `ELASTICSEARCH_TIMEOUT_SECONDS`, `ELASTICSEARCH_REPLICAS` | `30`, `0` | Request timeout; replicas of a new site index (0 on a single node, 1 in production) |
 | `RATE_LIMIT_*` | governance.md section 4 | Per-site and per-visitor limits |
 | `ANTHROPIC_API_KEY` | none | Read by the Anthropic SDK itself (or an `ant auth login` profile) when `LLM_PROVIDER=claude`. Without credentials answers are degraded (`llm_unavailable`). Never logged |
-| `LLM_MODEL`, `LLM_SITE_MODELS` | `claude-opus-5-5`, `{}` | Global default model, and a per-site override by tenant slug as JSON (`{"demo": "claude-sonnet-5-5"}`) |
+| `LLM_MODEL`, `LLM_SITE_MODELS` | `claude-opus-5-5`, `{}` | Global default model, and a per-site override by tenant slug as JSON (`{"demo": "claude-sonnet-5-5"}`). Both providers use them |
 | `LLM_EFFORT`, `LLM_MAX_OUTPUT_TOKENS`, `LLM_MAX_INPUT_TOKENS`, `LLM_MAX_PASSAGES` | `low`, `4096`, `6000`, `8` | Opus 5.5 cannot disable thinking, so effort `low` is the latency control; the output cap counts thinking tokens (governance section 3) |
-| `LLM_FIRST_TOKEN_TIMEOUT_SECONDS`, `LLM_TOTAL_TIMEOUT_SECONDS` | `5`, `20` | Past either, the answer is degraded (`llm_timeout`) |
+| `LLM_FIRST_TOKEN_TIMEOUT_SECONDS`, `LLM_TOTAL_TIMEOUT_SECONDS` | `5`, `20` | Past either, the answer is degraded (`llm_timeout`). Not used by the `claude-code` provider, which has its own (next rows) |
+| `CLAUDE_CODE_PATH` | `claude` | `LLM_PROVIDER=claude-code` only (`APP_ENV=local` only): the Claude Code CLI, a name on `PATH` or a full path |
+| `LLM_CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_SECONDS`, `LLM_CLAUDE_CODE_TOTAL_TIMEOUT_SECONDS` | `15`, `45` | `claude-code` only, instead of the two above (CLI start-up adds seconds). Past either, degraded (`llm_timeout`) and the process is killed. Measured: first token 1.2 to 1.9 s, whole answer 1.9 to 3.2 s |
 | `LLM_DAILY_TOKEN_BUDGET_PER_SITE` | `0` (unlimited) | In memory, per process. Over it: degraded (`budget_exceeded`) |
 | `LLM_INPUT_USD_PER_MTOK`, `LLM_OUTPUT_USD_PER_MTOK`, `LLM_CACHE_READ_USD_PER_MTOK`, `LLM_CACHE_WRITE_USD_PER_MTOK` | `4`, `20`, `0.20`, `5` | Rates for the cost metric (Opus 5.5 list prices) |
 | `CRAWLER_BASE_URL`, `CRAWLER_ALLOWED_HOSTS`, `CRAWLER_MAX_PAGES`, `CRAWLER_CONCURRENCY`, `CRAWLER_DELAY_SECONDS` | unset | The `crawl` command's defaults, which its options override (`--base-url`, `--allowed-host`, `--max-pages`, `--concurrency`, `--delay`). What neither sets is the crawler's own default: 5000 pages, 4 requests in flight, 0.5 s between requests to a host |
@@ -154,7 +156,7 @@ demo site (the option replaces the list, so repeat the existing domains):
 ```
 
 Use the same host in the address bar and in the domains (`localhost` and `127.0.0.1` are different origins). The page
-warns when the host it was opened on is not registered. Answers need `LLM_PROVIDER=claude` and credentials; without them
+warns when the host it was opened on is not registered. Answers need `LLM_PROVIDER=claude` and credentials (or, on a developer machine, `LLM_PROVIDER=claude-code`, see [Local Claude Code provider](#local-claude-code-provider)); without them
 the widget shows plain results and the "plain results" note. Not verified in a browser from this repository's tests:
 the pages are tested over HTTP, and the inline script is syntax-checked, but a person should open it once.
 
@@ -278,7 +280,8 @@ aisearch/
                     origins.py (who may read responses cross-origin)
   tenants/          tenant and key tables, key hashing, TenantService, domains
   ratelimit/        in-memory limiter, visitor identity, per-endpoint policy
-  llm/              stub.py, claude.py (Claude provider), prompt.py (versioned prompt),
+  llm/              stub.py, claude.py (Claude provider), claude_code.py (Claude Code CLI provider, local only),
+                    prompt.py (versioned prompt),
                     protocol.py (parser of the model's streamed output), budget.py (tokens per site)
   answering.py      /v1/answer orchestration: results, LLM events, done, degraded mode
   redaction.py      PII redaction of the query before it reaches the LLM
@@ -339,7 +342,7 @@ rules: methods are `async`; build with `from_settings(settings)`; release in `ac
 | `IndexBackend` | `INDEX_BACKEND` | `aisearch/backends/elasticsearch.py` (done) | One index per site behind `site.index_alias`; `upsert_document` replaces **all** chunks of a document id; `delete_document`, `delete_documents(doc_type, locale)` (returns documents, not chunks); `mark_generation` and `purge_stale` with the refreshed-in-generation rule and persisted, shared state (404 if never marked, 409 after completion, idempotent); `bm25_search` and `knn_search` as separate calls with locale, type and taxonomy filters, fusion and rerank stay in the core; one embedding model version per index; `health` never raises |
 | `Embedder` | `EMBEDDER` (`hashing`; `bge-m3` planned) | `aisearch/embedders/hashing.py` (done: deterministic, no model download), later `bge_m3.py` | `embed(texts, kind)` returns one vector per text in order, `dimensions` floats each; expose `model_version` and `dimensions`; no CPU-bound work on the event loop; no text leaves Tink hosting |
 | `Reranker` | `RERANKER` (`none`, `lexical`; `bge-reranker` planned) | `aisearch/rerankers/lexical.py` (done, stand-in), later `bge.py` | `rerank(query, passages, top_k)` returns at most `top_k` passages best first. `none` means no reranker (the registry returns `None`) |
-| `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`) | `aisearch/llm/claude.py` (stub: `aisearch/llm/stub.py`) | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. Framing helpers: `aisearch/api/sse.py` |
+| `LLMProvider` | `LLM_PROVIDER` (`stub`, `claude`, `claude-code`) | `aisearch/llm/claude.py` (Anthropic API), `aisearch/llm/claude_code.py` (local CLI, `APP_ENV=local` only, see [below](#local-claude-code-provider)); stub: `aisearch/llm/stub.py` | `stream_answer(AnswerInput)` yields group, summary delta and citation events (or one `AnswerDeclinedEvent`) plus a final usage event, also when it then raises; raise `LLMError` subclasses (they become degraded answers, not HTTP errors); `health` never raises and spends no tokens. The core adds `results` and `done`, validates citations against the retrieved set, and owns degraded mode. A provider may declare its own `first_token_timeout_seconds` / `total_timeout_seconds` (default `None`: the global ones) and `bills_per_token = False` (tokens are recorded, cost is 0). Framing helpers: `aisearch/api/sse.py` |
 | `SourceConnector` | no switch: the `crawl` command builds the connector (`SitemapConnector.from_settings` reads `CRAWLER_*`) | `aisearch/connectors/sitemap.py` (done, see [Crawler](#crawler)) | `iter_documents(site, since)` yields canonical `Document`s with `access="public"`, skipping empty pages and never aborting on one bad page; the caller sends them to `/v1/documents:bulk` with a generation, then completes it |
 | `RateLimiter` | `RATE_LIMITER` (`memory`) | `aisearch/ratelimit/memory.py` (a Redis one later) | `hit(checks)` charges all checks atomically or none, returns the longest `Retry-After`; counters shared across API nodes in production; keys never hold a raw IP |
 
@@ -355,7 +358,7 @@ the interfaces.
 the `get_retrieve` dependency), then streams
 `results` (the same hits, snippets and scores as `/v1/search` for that query), the LLM's `group`, `summary.delta` and
 `citation` events, and `done`. Any LLM problem (no credentials,
-error, first token over 5 s, total over 20 s, refusal, rejected output, over budget, answers off, redaction
+error, first token over 5 s, total over 20 s (the `claude-code` provider: 15 s and 45 s), refusal, rejected output, over budget, answers off, redaction
 failure) ends in the plain results and `done` with `degraded: true` and a `reason`. Only a bug after the first byte
 becomes an `error` event. The visitor's query is redacted (`redaction.py`) before it enters the prompt; retrieval
 gets the original text.
@@ -373,6 +376,62 @@ or the single line `@@no_answer`. Ids the model was not shown are dropped, and t
 against the returned hits. The system prompt never varies per request (`PROMPT_VERSION` is logged with every
 answer); the query and passages travel escaped in delimited blocks as data. A live test against the real API runs
 with `ANTHROPIC_API_KEY=... .venv/bin/pytest -m live`.
+
+## Local Claude Code provider
+
+`LLM_PROVIDER=claude-code` answers through the owner's locally installed Claude Code CLI (`claude -p`, the owner's own
+login) for **local development only**: there is no Anthropic Console account or API key. It uses the same versioned
+prompt and the same line-protocol parser as the `claude` provider, so the events are identical.
+
+```bash
+# .env (repo root) or the environment; claude must be logged in (run `claude` once) and on PATH
+APP_ENV=local
+LLM_PROVIDER=claude-code
+# CLAUDE_CODE_PATH=/home/me/.local/bin/claude     # if it is not on PATH
+```
+
+- **Local only.** With any other `APP_ENV` the app refuses to start (`check_startup`), and the registry refuses to build
+  the provider: a personal plan must not serve a shared service. Use `claude` (API key) or the in-house LLM there.
+- **Model and effort.** `LLM_MODEL` / `LLM_SITE_MODELS` as for `claude` (default `claude-opus-5-5`); `LLM_EFFORT` (default
+  `low`) goes to the CLI's `--effort`. `LLM_MAX_OUTPUT_TOKENS` is not applied (the CLI has no flag for it).
+- **Timeouts.** `LLM_CLAUDE_CODE_FIRST_TOKEN_TIMEOUT_SECONDS` (15) and `LLM_CLAUDE_CODE_TOTAL_TIMEOUT_SECONDS` (45)
+  replace the API provider's 5 s / 20 s while it is active. On the developer machine the CLI took 1.2 to 1.9 s to the
+  first text token and 1.9 to 3.2 s for a whole answer (4 runs, Opus 5.5, effort low, about 100 output tokens), so the
+  defaults leave a wide margin for a cold start or a busy plan. Past a deadline the answer is degraded
+  (`llm_timeout`) and the subprocess is killed.
+- **Isolation.** One subprocess per answer, with `--print --output-format stream-json --verbose
+  --include-partial-messages` (text arrives as it is written), `--system-prompt` (our constant prompt replaces the CLI's),
+  `--tools ""` (no tools), `--strict-mcp-config` with no MCP config (no MCP server), `--setting-sources ""` (no user,
+  project or local settings, hooks or permissions), `--disable-slash-commands` (no skills), `--safe-mode` (no `CLAUDE.md`,
+  plugins, hooks, agents), `--no-session-persistence` (nothing saved). It runs in an empty temporary directory, removed
+  afterwards. The user message (escaped passages, redacted query) is sent on **stdin**, never in argv, so it is not
+  visible in `ps` and has no length limit; only the constant system prompt is in argv. `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
+  is set. Checked with the real CLI: with these flags the call carried about 0.7k input tokens, against about 138k with
+  the owner's configuration loaded. What the CLI still adds and we cannot remove: the account's email address and an
+  environment block (working directory, OS) in the context. They go to Anthropic only, as with any Claude Code call.
+- **Under a parent Claude Code session.** A session exports `CLAUDECODE`, `CLAUDE_CODE_*` (session id, messaging socket
+  and token, entrypoint), `CLAUDE_PID` and `CLAUDE_EFFORT` to its children. The provider removes them from the child's
+  environment so it does not behave as a nested session of the owner's; it keeps `CLAUDE_CODE_OAUTH_TOKEN` and
+  `CLAUDE_CONFIG_DIR`/`HOME` (where the login lives). It also removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`, so
+  the call always uses the login and never silently bills an API key.
+- **Failures are degraded answers, never HTTP errors.** A CLI that is missing or cannot start, exits non-zero, ends
+  without a result, or reports an error (login expired, plan rate limit, unknown model) is `llm_unavailable`; a refusal, a
+  cut-off or output outside the protocol is `output_rejected`; a deadline is `llm_timeout`. The process group is killed on
+  timeout, on cancellation (the client left, the core's deadline) and when the stream ends, so no process is left behind.
+  Logs carry counts, durations, the exit code, the HTTP status and the CLI's own error code, never the query, the model's
+  text or the CLI's stderr.
+- **Usage and cost.** Tokens come from the `result` message of the stream and feed the token counters and the daily
+  budget as for the API provider. Cost is **0**: a plan is not billed per token, so the per-token rates do not apply, and the
+  CLI's own `total_cost_usd` is a list-price estimate, not what the plan charges. Plan limits are real, though: a
+  burst of answers can hit the five-hour or weekly limit, and the answers then degrade (`llm_unavailable`, `api_error_status`
+  429 in the log). The eval harness reads cost from the counters, so a run against this provider reports no cost.
+- **Health.** `/v1/health` reports `up` when the CLI is on `PATH` and `claude --version` runs (no model call, no tokens),
+  `down` otherwise (the service is then `degraded`, as for any LLM outage).
+- **Caveats.** POSIX only (own process group). Each answer starts a CLI process, so expect heavier answers than the API
+  (`RATE_LIMIT_*` still apply). The flags are those of Claude Code 2.1.336; a CLI upgrade that renames one makes the call
+  fail (degraded), and the opt-in live test shows it: `AISEARCH_LIVE_CLAUDE_CODE=1 .venv/bin/pytest -m live_cli -s` (a few
+  short calls on the plan, prints the measured latency). The unit tests use a fake `claude` script
+  (`tests/fake_claude.py`) and spend nothing.
 
 ## Logging and privacy
 

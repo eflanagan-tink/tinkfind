@@ -18,6 +18,10 @@ AppEnv = Literal["local", "int", "qa", "pp", "prod"]
 
 DEFAULT_ADMIN_PASSWORD = "admin"  # noqa: S105 - the documented local-only default
 
+# The LLM provider that answers through the owner's local Claude Code login (see
+# aisearch.llm.claude_code). A personal plan must not serve a shared service: local only.
+CLAUDE_CODE_PROVIDER = "claude-code"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -86,6 +90,12 @@ class Settings(BaseSettings):
     llm_cache_read_usd_per_mtok: float = 0.20
     llm_cache_write_usd_per_mtok: float = 5.0
 
+    # LLM_PROVIDER=claude-code only (local development, through the owner's own Claude Code login).
+    # The CLI's start-up adds seconds, so its timeouts replace the two above while it is active.
+    claude_code_path: str = "claude"  # executable name on PATH, or a full path
+    llm_claude_code_first_token_timeout_seconds: float = 15.0
+    llm_claude_code_total_timeout_seconds: float = 45.0
+
     # The widget's ES modules, served at /widget/. Unset: the repo's widget/ directory.
     widget_dir: Path | None = None
 
@@ -121,12 +131,26 @@ class Settings(BaseSettings):
         return DEFAULT_ADMIN_PASSWORD if self.is_local else ""
 
 
+def require_local_for_claude_code(settings: Settings) -> None:
+    """The ``claude-code`` LLM provider runs on a personal Claude Code login: ``APP_ENV=local``
+    only. Checked at startup and again when the provider is built."""
+    if not settings.is_local:
+        raise ConfigError(
+            f"LLM_PROVIDER={CLAUDE_CODE_PROVIDER} is allowed only with APP_ENV=local: it answers "
+            "through a personal Claude Code login, which must not serve a shared service. "
+            f"Refusing to start with APP_ENV={settings.app_env}."
+        )
+
+
 def check_startup(settings: Settings) -> None:
     """Refuse to start with unsafe settings.
 
     The admin account exists with ``admin``/``admin`` only when ``APP_ENV=local``.
-    Anywhere else the password must be set and must not be ``admin``.
+    Anywhere else the password must be set and must not be ``admin``, and the ``claude-code``
+    LLM provider (a personal login) is refused.
     """
+    if settings.llm_provider == CLAUDE_CODE_PROVIDER:
+        require_local_for_claude_code(settings)
     if settings.is_local:
         return
     password = settings.admin_password_value()
