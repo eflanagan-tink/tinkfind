@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections import Counter, deque
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -30,6 +30,7 @@ import httpx
 from defusedxml import ElementTree as SafeET  # sitemaps come from untrusted sites
 from defusedxml.common import DefusedXmlException
 
+from aisearch.connectors.base import RunReport
 from aisearch.connectors.fetch import (
     HTML_TYPES,
     FetchConfig,
@@ -117,18 +118,6 @@ class CrawlConfig:
 class SitemapEntry:
     loc: str
     lastmod: str | None = None
-
-
-@dataclass(slots=True)
-class RunReport:
-    """What the last ``iter_documents`` run did. ``incomplete`` lists the reasons a full crawl's
-    result must not be used to delete anything (a sitemap that could not be read, a page cap
-    hit, pages that failed with a server or network error)."""
-
-    counts: Counter[str] = field(default_factory=Counter)
-    incomplete: list[str] = field(default_factory=list)
-    transient_failures: int = 0
-    attempted: int = 0
 
 
 def parse_sitemap(data: bytes) -> tuple[str, list[SitemapEntry]]:

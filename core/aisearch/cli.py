@@ -10,11 +10,11 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
@@ -25,6 +25,11 @@ from aisearch.errors import AppError, ConfigError
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
 from aisearch.tenants.models import Tenant
 from aisearch.tenants.service import IssuedKey, TenantService
+
+if TYPE_CHECKING:
+    from aisearch.connectors.base import ReportingConnector
+    from aisearch.connectors.push import CrawlSummary
+    from aisearch.interfaces import Embedder
 
 app = typer.Typer(help="Manage AI Search tenants and API keys.", no_args_is_help=True)
 tenant_app = typer.Typer(help="Tenants (one per site).", no_args_is_help=True)
@@ -200,6 +205,26 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, ElasticsearchIndexBackend]
     return settings, site, backend
 
 
+@asynccontextmanager
+async def _index_run(
+    backend: ElasticsearchIndexBackend, embedder: Embedder | None = None
+) -> AsyncIterator[None]:
+    """An ``index`` command's work: a re-index error becomes a message and exit code 1, and the
+    embedder (when there is one) and the backend are closed whatever happens."""
+    from aisearch.reembed import ReindexError
+
+    try:
+        yield
+    except ReindexError as exc:
+        raise _fail(str(exc)) from exc
+    except (AppError, ConfigError) as exc:
+        raise _fail(getattr(exc, "detail", None) or str(exc)) from exc
+    finally:
+        if embedder is not None:
+            await embedder.aclose()
+        await backend.aclose()
+
+
 @index_app.command("reembed")
 def index_reembed(
     site: Annotated[str, typer.Argument(help="Site id or slug")],
@@ -213,7 +238,7 @@ def index_reembed(
     """
     from aisearch import registry
     from aisearch.logconfig import configure_logging
-    from aisearch.reembed import ReindexError, reembed_site
+    from aisearch.reembed import reembed_site
 
     configure_logging(os.environ.get("LOG_LEVEL", "WARNING"))
     settings, site_ref, backend = _index_site(site)
@@ -228,18 +253,11 @@ def index_reembed(
                 last = time.monotonic()
                 typer.echo(f"  {chunks} chunks")
 
-        try:
+        async with _index_run(backend, embedder):
             await embedder.warmup()
             result = await reembed_site(
                 backend, embedder, site_ref, batch_size=batch_size, progress=progress
             )
-        except ReindexError as exc:
-            raise _fail(str(exc)) from exc
-        except (AppError, ConfigError) as exc:
-            raise _fail(getattr(exc, "detail", None) or str(exc)) from exc
-        finally:
-            await embedder.aclose()
-            await backend.aclose()
         typer.echo(
             f"{result.chunks} chunks of {result.source_index} embedded with "
             f"{result.model_version} into {result.target_index}."
@@ -270,7 +288,7 @@ def index_switch_alias(
     the old one will keep writing its vectors into the new index.
     """
     from aisearch import registry
-    from aisearch.reembed import ReindexError, switch_site
+    from aisearch.reembed import switch_site
 
     settings, site_ref, backend = _index_site(site)
 
@@ -280,14 +298,8 @@ def index_switch_alias(
             embedder = registry.create_embedder(settings)  # not loaded: only its version is read
             version = embedder.model_version
             await embedder.aclose()
-        try:
+        async with _index_run(backend):
             result = await switch_site(backend, site_ref, version, force=force)
-        except ReindexError as exc:
-            raise _fail(str(exc)) from exc
-        except (AppError, ConfigError) as exc:
-            raise _fail(getattr(exc, "detail", None) or str(exc)) from exc
-        finally:
-            await backend.aclose()
         typer.echo(
             f"{site_ref.index_alias} now points at {result.index} ({result.chunks} chunks); "
             f"it pointed at {', '.join(result.previous_indexes)}, which is kept."
@@ -318,6 +330,98 @@ def _secret_key(key_env: str, key_file: Path | None) -> str:
     if not value:
         raise _fail(f"No site key: {source} is empty or unset.", 2)
     return value
+
+
+def _since_option(since: str | None) -> datetime | None:
+    """The ``--since`` option as a time (``None`` when absent)."""
+    from aisearch.extract.dates import parse_timestamp
+
+    if since is None:
+        return None
+    since_at = parse_timestamp(since)
+    if since_at is None:
+        raise _fail("--since must be an ISO 8601 date or time.", 2)
+    return since_at
+
+
+def _core_target(
+    core_url: str, allow_insecure_http: bool, key_env: str, key_file: Path | None
+) -> tuple[str, str]:
+    """The core URL (checked) and the site's secret key, for a push that is not a dry run."""
+    from aisearch.net import check_core_url
+
+    try:
+        url = check_core_url(core_url, allow_insecure=allow_insecure_http)
+    except (ValueError, ConfigError) as exc:
+        raise _fail(str(exc), 2) from exc
+    return url, _secret_key(key_env, key_file)
+
+
+def _report_summary(summary: CrawlSummary, dry_run: Path | None, incremental: bool) -> None:
+    typer.echo(
+        f"generation {summary.generation}: {summary.documents} documents"
+        + (
+            f" written to {dry_run}"
+            if dry_run
+            else f", {summary.batches} batches, "
+            f"{summary.accepted} accepted, {summary.rejected} rejected"
+        )
+    )
+    if summary.counts:
+        typer.echo("  " + ", ".join(f"{k}={v}" for k, v in summary.counts.items()))
+    if summary.completed:
+        typer.echo(f"  completed: {summary.deleted} stale documents deleted")
+    else:
+        typer.secho(
+            "  not completed (nothing deleted): " + "; ".join(summary.not_completed),
+            fg=typer.colors.YELLOW if incremental or dry_run else typer.colors.RED,
+        )
+
+
+async def _push_run(
+    connector: ReportingConnector,
+    *,
+    site: str,
+    locales: tuple[str, ...],
+    core: tuple[str, str] | None,
+    since_at: datetime | None,
+    generation: str | None,
+    batch_size: int,
+    dry_run: Path | None,
+    max_error_ratio: float,
+    close_connector: Callable[[], Awaitable[None]] | None = None,
+    source_error: str | None = None,
+) -> None:
+    """Run a connector into the core (or a JSONL file), then print the summary. A core error
+    becomes a message and exit code 1; with ``source_error``, so does any other failure, named
+    by its type only (the message could echo connection settings)."""
+    from aisearch.connectors.push import CoreClient, CoreError, new_generation, run_crawl
+
+    client = CoreClient(*core) if core else None
+    site_ref = SiteRef(tenant_id=site, slug=site, index_alias="", locales=locales)
+    try:
+        summary = await run_crawl(
+            connector,
+            site_ref,
+            core=client,
+            generation=generation or new_generation(incremental=since_at is not None),
+            since=since_at,
+            batch_size=batch_size,
+            dry_run_path=dry_run,
+            max_error_ratio=max_error_ratio,
+        )
+    except CoreError as exc:
+        raise _fail(str(exc)) from exc
+    except Exception as exc:
+        if source_error is None:
+            raise
+        raise _fail(f"{source_error} ({type(exc).__name__}).") from exc
+    finally:
+        if close_connector is not None:
+            await close_connector()
+        if client is not None:
+            await client.aclose()
+    _report_summary(summary, dry_run, since_at is not None)
 
 
 @app.command("crawl")
@@ -392,20 +496,12 @@ def crawl(
     what the crawl did not see. With --since, only changed pages are sent and nothing is
     deleted. Needs the site's secret key (AISEARCH_SITE_KEY or --key-file) unless --dry-run.
     """
-    from aisearch.connectors.push import CoreClient, CoreError, new_generation, run_crawl
     from aisearch.connectors.sitemap import CrawlConfig, SitemapConnector
-    from aisearch.extract.dates import parse_timestamp
     from aisearch.extract.html import TypeRule
     from aisearch.logconfig import configure_logging
-    from aisearch.models import SiteRef
-    from aisearch.net import check_core_url
 
     configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
-    since_at: datetime | None = None
-    if since is not None:
-        since_at = parse_timestamp(since)
-        if since_at is None:
-            raise _fail("--since must be an ISO 8601 date or time.", 2)
+    since_at = _since_option(since)
     try:
         rules = tuple(TypeRule.parse(text) for text in type_rule or [])
         config = CrawlConfig.from_settings(
@@ -421,53 +517,24 @@ def crawl(
             timeout_seconds=timeout,
             max_pages=max_pages,
         )
-        client_url = (
-            None if dry_run else check_core_url(core_url, allow_insecure=allow_insecure_http)
-        )
-    except (ValueError, ConfigError) as exc:  # bad options, check_core_url, bad settings
+    except (ValueError, ConfigError) as exc:  # bad options, bad settings
         raise _fail(str(exc), 2) from exc
-    secret = None if dry_run else _secret_key(key_env, key_file)
+    core = None if dry_run else _core_target(core_url, allow_insecure_http, key_env, key_file)
 
     async def main() -> None:
         connector = SitemapConnector(config)
-        core = CoreClient(client_url, secret) if client_url and secret else None
-        run_id = generation or new_generation(incremental=since_at is not None)
-        site_ref = SiteRef(tenant_id=site, slug=site, index_alias="", locales=config.locales)
-        try:
-            summary = await run_crawl(
-                connector,
-                site_ref,
-                core=core,
-                generation=run_id,
-                since=since_at,
-                batch_size=batch_size,
-                dry_run_path=dry_run,
-                max_error_ratio=max_error_ratio,
-            )
-        except CoreError as exc:
-            raise _fail(str(exc)) from exc
-        finally:
-            await connector.aclose()
-            if core is not None:
-                await core.aclose()
-        typer.echo(
-            f"generation {summary.generation}: {summary.documents} documents"
-            + (
-                f" written to {dry_run}"
-                if dry_run
-                else f", {summary.batches} batches, "
-                f"{summary.accepted} accepted, {summary.rejected} rejected"
-            )
+        await _push_run(
+            connector,
+            site=site,
+            locales=config.locales,
+            core=core,
+            since_at=since_at,
+            generation=generation,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            max_error_ratio=max_error_ratio,
+            close_connector=connector.aclose,
         )
-        if summary.counts:
-            typer.echo("  " + ", ".join(f"{k}={v}" for k, v in summary.counts.items()))
-        if summary.completed:
-            typer.echo(f"  completed: {summary.deleted} stale documents deleted")
-        else:
-            typer.secho(
-                "  not completed (nothing deleted): " + "; ".join(summary.not_completed),
-                fg=typer.colors.YELLOW if since_at or dry_run else typer.colors.RED,
-            )
 
     asyncio.run(main())
 
@@ -549,18 +616,10 @@ def drupal_import(
         DrupalDbConnector,
         PyMySqlDatabase,
     )
-    from aisearch.connectors.push import CoreClient, CoreError, new_generation, run_crawl
-    from aisearch.extract.dates import parse_timestamp
     from aisearch.logconfig import configure_logging
-    from aisearch.models import SiteRef
-    from aisearch.net import check_core_url
 
     configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
-    since_at: datetime | None = None
-    if since is not None:
-        since_at = parse_timestamp(since)
-        if since_at is None:
-            raise _fail("--since must be an ISO 8601 date or time.", 2)
+    since_at = _since_option(since)
     try:
         config = DrupalDbConfig(
             base_url=base_url,
@@ -568,54 +627,23 @@ def drupal_import(
             locales=tuple(locale or SUPPORTED_LOCALES),
         )
         db_settings = DbSettings.from_url(db_url, os.environ.get(db_password_env, "").strip())
-        client_url = (
-            None if dry_run else check_core_url(core_url, allow_insecure=allow_insecure_http)
-        )
-    except (ValueError, ConfigError) as exc:  # bad options, check_core_url, bad URL
+    except (ValueError, ConfigError) as exc:  # bad options, bad URL
         raise _fail(str(exc), 2) from exc
-    secret = None if dry_run else _secret_key(key_env, key_file)
+    core = None if dry_run else _core_target(core_url, allow_insecure_http, key_env, key_file)
 
     async def main() -> None:
-        connector = DrupalDbConnector(config, lambda: PyMySqlDatabase(db_settings))
-        core = CoreClient(client_url, secret) if client_url and secret else None
-        run_id = generation or new_generation(incremental=since_at is not None)
-        site_ref = SiteRef(tenant_id=site, slug=site, index_alias="", locales=config.locales)
-        try:
-            summary = await run_crawl(
-                connector,
-                site_ref,
-                core=core,
-                generation=run_id,
-                since=since_at,
-                batch_size=batch_size,
-                dry_run_path=dry_run,
-                max_error_ratio=max_error_ratio,
-            )
-        except CoreError as exc:
-            raise _fail(str(exc)) from exc
-        except Exception as exc:  # the driver's errors: say what failed, never echo settings
-            raise _fail(f"Reading the Drupal database failed ({type(exc).__name__}).") from exc
-        finally:
-            if core is not None:
-                await core.aclose()
-        typer.echo(
-            f"generation {summary.generation}: {summary.documents} documents"
-            + (
-                f" written to {dry_run}"
-                if dry_run
-                else f", {summary.batches} batches, "
-                f"{summary.accepted} accepted, {summary.rejected} rejected"
-            )
+        await _push_run(
+            DrupalDbConnector(config, lambda: PyMySqlDatabase(db_settings)),
+            site=site,
+            locales=config.locales,
+            core=core,
+            since_at=since_at,
+            generation=generation,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            max_error_ratio=max_error_ratio,
+            source_error="Reading the Drupal database failed",
         )
-        if summary.counts:
-            typer.echo("  " + ", ".join(f"{k}={v}" for k, v in summary.counts.items()))
-        if summary.completed:
-            typer.echo(f"  completed: {summary.deleted} stale documents deleted")
-        else:
-            typer.secho(
-                "  not completed (nothing deleted): " + "; ".join(summary.not_completed),
-                fg=typer.colors.YELLOW if since_at or dry_run else typer.colors.RED,
-            )
 
     asyncio.run(main())
 
