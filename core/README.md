@@ -165,6 +165,26 @@ warns when the host it was opened on is not registered. Answers need `LLM_PROVID
 the widget shows plain results and the "plain results" note. Not verified in a browser from this repository's tests:
 the pages are tested over HTTP, and the inline script is syntax-checked, but a person should open it once.
 
+### Restart the local VIA Rail demo
+
+The `demo` site already holds the VIA Rail pages imported from the local Drupal database, embedded with bge-m3; its
+data is kept in Elasticsearch's Docker volume and the local SQLite database, so a restart needs no re-import:
+
+```bash
+cd ~/www/tools/tinkfind
+docker compose up -d                      # Elasticsearch
+cd core
+set -a; . ../.env; set +a                 # ELASTIC_PASSWORD
+export ELASTICSEARCH_PASSWORD=$ELASTIC_PASSWORD APP_ENV=local \
+       EMBEDDER=bge-m3 EMBEDDER_OFFLINE=true LLM_PROVIDER=claude-code RERANKER=lexical
+.venv/bin/uvicorn aisearch.app:create_app --factory --no-proxy-headers --host 127.0.0.1 --port 8000
+# wait for "Uvicorn running", then open http://127.0.0.1:8000/demo/demo  (Ctrl+C stops it)
+```
+
+`EMBEDDER=bge-m3` must match the index the `demo` alias points at (the core refuses a mismatch). `EMBEDDER_OFFLINE`
+loads the model from the local cache without calling Hugging Face. The browser remembers the public key; if it was
+forgotten, use the fragment link with the key printed by `tenant create`.
+
 ## Crawler
 
 Indexes a site that has no CMS plugin: reads its sitemap, extracts each page to the canonical document
