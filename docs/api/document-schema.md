@@ -1,21 +1,21 @@
 # Canonical document schema (v0 draft)
 
-Every site, whatever its CMS, sends the AI Search core the same shape: one **document** per translation of one piece of public content. A plugin's main job is to map its content model to this shape and nothing more. The machine-readable definition is the `Document` schema in [`openapi.yaml`](openapi.yaml); this page explains the rules behind each field. Values marked **Proposal** are limits to confirm in review.
+Every site, whatever its CMS, sends the AI Search core the same shape: one **document** per translation of one piece of public content. A plugin's main job is to map its content model to this shape and nothing more. The machine-readable definition is the `Document` schema in [`openapi.yaml`](openapi.yaml); this page explains the rules behind each field.
 
 ## Fields
 
 | Field | Type | Required | Rules | Example |
 | --- | --- | --- | --- | --- |
 | `id` | string | yes | `{entity_id}:{locale}`. `entity_id` is the source item's identifier: unique per site, stable across updates, characters `A-Z a-z 0-9 . _ ~ -` only (no `:`), 1 to 128 characters. The suffix equals `locale`. In a URL path the `:` is sent as `%3A`. | `123:fr` |
-| `url` | string (absolute URI) | yes | Canonical public URL of this translation, `http` or `https`, up to 2048 characters. Reachable by an anonymous visitor. This is the link shown in results and the only kind of URL an answer may cite. **Proposal:** the host must be one of the site's registered domains. | `https://www.example.com/fr/billets/changer` |
+| `url` | string (absolute URI) | yes | Canonical public URL of this translation, `http` or `https`, up to 2048 characters. Reachable by an anonymous visitor. This is the link shown in results and the only kind of URL an answer may cite. The host must be one of the site's registered domains, or the document is rejected with 422 (pointer `/url`; in a batch, only that document). `*.example.com` matches subdomains only, so register `example.com` too. Case and a trailing dot in the host are ignored. A site with no registered domains is not restricted. | `https://www.example.com/fr/billets/changer` |
 | `title` | string | yes | Plain text, 1 to 500 characters, no markup, HTML entities decoded. | `Changer un billet` |
-| `body` | string | yes | Cleaned plain text of the content, 1 to 200 000 characters (**Proposal**). See [Cleaning `body`](#cleaning-body). | `Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.` |
+| `body` | string | yes | Cleaned plain text of the content, 1 to 200 000 characters. See [Cleaning `body`](#cleaning-body). | `Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.` |
 | `locale` | string (enum) | yes | `fr` or `en`. Two-letter language code; a regional variant such as `fr-CA` is sent as `fr` in v0. The enum is extensible: new locales are added later, and clients must tolerate unknown values in responses. | `fr` |
 | `type` | string | yes | Content type machine name chosen by the adapter, matching `^[a-z0-9_-]{1,64}$`. Used as a search filter. | `page` |
 | `taxonomy` | object | no | Vocabulary machine name (`^[a-z0-9_-]{1,64}$`) to an array of term labels. Up to 20 vocabularies, 50 terms each, terms 1 to 200 characters, no duplicates within a vocabulary. Terms are opaque strings; filters match them exactly and case-sensitively. Omit when the content has no classification. | `{"topic": ["Billets"], "region": ["Quebec"]}` |
 | `access` | string (enum) | yes | Only `public` in v0, sent explicitly. Any other value is rejected with 422. Private or role-based content is out of scope. | `public` |
 | `updated_at` | string (date-time) | yes | RFC 3339 timestamp of the last change to the content in the source CMS, in UTC (`Z`) or with an offset. | `2026-11-20T15:04:05Z` |
-| `metadata` | object | no | Free-form adapter data, up to 16 KiB serialized (**Proposal**). Stored with the document, not searched or returned in v0. Must not contain personal information. | `{"nid": 123}` |
+| `metadata` | object | no | Free-form adapter data, up to 16 KiB serialized. Stored with the document, not searched or returned in v0. Must not contain personal information. | `{"nid": 123}` |
 
 Unknown top-level fields are rejected with 422. Put adapter-specific data in `metadata`.
 
@@ -79,7 +79,7 @@ Node `123`, bundle `page`, published, in French with an English translation. The
   "id": "123:fr",
   "url": "https://www.example.com/fr/billets/changer",
   "title": "Changer un billet",
-  "body": "Changer un billet\n\nVous pouvez changer votre billet jusqu'a 24 heures avant le depart.\n\n- Modification en ligne\n- Modification par telephone",
+  "body": "Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.\n\n- Modification en ligne\n- Modification par telephone",
   "locale": "fr",
   "type": "page",
   "taxonomy": { "topic": ["Billets"] },
@@ -113,7 +113,7 @@ Post `456` (post type `page`), published, with no password, in French. With Poly
   "id": "456:fr",
   "url": "https://blog.example.com/fr/conseils-de-voyage/",
   "title": "Conseils de voyage",
-  "body": "Conseils de voyage\n\nArrivez a la gare 30 minutes avant le depart.\n\nBagages\n\nChaque voyageur a droit a deux bagages.",
+  "body": "Arrivez a la gare 30 minutes avant le depart.\n\nBagages\n\nChaque voyageur a droit a deux bagages.",
   "locale": "fr",
   "type": "page",
   "taxonomy": { "category": ["Voyager"], "post_tag": ["bagages", "gare"] },
@@ -123,9 +123,12 @@ Post `456` (post type `page`), published, with no password, in French. With Poly
 }
 ```
 
-## Open points on this schema
+## Decisions
 
-- Whether `taxonomy` terms should be labels (as above) or stable ids or slugs, which survive a renamed term but need a label for display.
-- Whether `metadata` (for example a teaser image URL) should be returned in search hits so a widget can show thumbnails.
-- Whether regional locales (`fr-CA`) deserve their own values instead of being sent as `fr`.
-- Whether `url` must be restricted to the site's registered domains (the Proposal above), which blocks crawling content hosted on a CDN or sub-site not on the list.
+Settled for v0:
+
+- **Taxonomy terms are labels.** They are what a visitor reads and filters on, and a stable id would need a label lookup. A renamed term means reindexing the documents that carry it.
+- **`metadata` is not returned in search hits.** Whatever an adapter puts in it would become public. If a widget needs thumbnails, they get a dedicated validated field (for example `image_url`), not free-form metadata.
+- **Regional locales fold to `fr` and `en`.** `fr-CA` is sent as `fr`. The enum stays extensible, so a new value can be added later.
+- **`url` must be on a registered domain.** The core rejects any other host with 422, so a document cannot point visitors to a site the tenant does not own. Content on a CDN or a sub-site not on the list needs its domain registered first.
+- **Size limits: `body` at most 200 000 characters, `metadata` at most 16 KiB serialized.** Both are enforced by the core.

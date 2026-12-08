@@ -37,6 +37,7 @@ class Principal:
     locales: tuple[str, ...]
     key_id: str
     scope: Scope
+    allowed_domains: tuple[str, ...] = ()
 
     @property
     def is_secret(self) -> bool:
@@ -45,7 +46,9 @@ class Principal:
     @property
     def site(self) -> SiteRef:
         """The site as the index, ingestion and retrieval interfaces address it."""
-        return SiteRef(self.tenant_id, self.slug, self.index_alias, self.locales)
+        return SiteRef(
+            self.tenant_id, self.slug, self.index_alias, self.locales, self.allowed_domains
+        )
 
     def require_locale(self, locale: str, pointer: str = "/locale") -> None:
         """422 if the site is not configured for ``locale``."""
@@ -112,4 +115,5 @@ def authenticate(
         locales=tuple(tenant.locales),
         key_id=resolved.api_key.id,
         scope=scope,
+        allowed_domains=tuple(tenant.allowed_domains),
     )

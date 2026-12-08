@@ -64,11 +64,10 @@ Collected from the open points and `TBD`s of all documents, deduplicated, after 
 6. Decide where embedding and rerank models run once downloads are approved: in-process or a separate inference service, and whether the reranker ships (ADR-0001, ADR-0002, hosting 4.4).
 7. Pick a Python version (hosting 3, 11).
 8. Review the OpenAPI proposals: no confirmation on `DELETE /v1/documents`, synchronous `PUT`, batch and size limits, the set of degraded `reason` values, whether `/v1/search` should expose rerank or vector degradation (openapi.yaml, governance 5).
-9. Review the document schema points: taxonomy as labels or ids, whether `metadata` is returned in hits, regional locales, `url` limited to registered domains (document-schema).
-10. Whether the service needs a DR stack in KO (hosting 2, 7, 11).
-11. Whether to auto-switch a tenant to degraded mode at a higher burn multiple, for example 4x (governance 10).
-12. Where latency and cost targets are asserted, QA or PP (plan Phase 1 exit versus hosting 7.2).
-13. Whether the 500-token output cap holds with Claude, since thinking tokens count as output and cannot be disabled on Opus 5.5 (governance 3).
+9. Whether the service needs a DR stack in KO (hosting 2, 7, 11).
+10. Whether to auto-switch a tenant to degraded mode at a higher burn multiple, for example 4x (governance 10).
+11. Where latency and cost targets are asserted, QA or PP (plan Phase 1 exit versus hosting 7.2).
+12. Whether the 500-token output cap holds with Claude, since thinking tokens count as output and cannot be disabled on Opus 5.5 (governance 3).
 
 ### Platform
 

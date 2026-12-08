@@ -942,8 +942,11 @@ components:
           description: >-
             Absolute canonical public URL of this translation. It is the link
             shown to visitors and the only kind of URL answers may cite, so it
-            must be reachable by anonymous visitors. **Proposal:** the host
-            must be one of the site's registered domains.
+            must be reachable by anonymous visitors. The host must be one of the
+            site's registered domains, or the document is refused with 422
+            (pointer `/url`). `*.example.com` matches subdomains only. Case
+            and a trailing dot in the host are ignored. A site with no
+            registered domains is not restricted.
         title:
           type: string
           minLength: 1
@@ -977,17 +980,14 @@ components:
           type: object
           description: >-
             Free-form adapter data (up to 16 KiB serialized). Stored with the
-            document but not searched or returned in v0. Must not contain
+            document but not searched and never returned in search hits. Must not contain
             personal information.
           additionalProperties: true
       examples:
         - id: "123:fr"
           url: https://www.example.com/fr/billets/changer
           title: Changer un billet
-          body: |-
-            Changer un billet
-
-            Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.
+          body: Vous pouvez changer votre billet jusqu'a 24 heures avant le depart.
           locale: fr
           type: page
           taxonomy:

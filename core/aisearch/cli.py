@@ -196,7 +196,11 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, Reindexable]:
         settings = load_settings()
         tenant = service.get_tenant(ref)
         site = SiteRef(
-            tenant.id, tenant.slug, f"{settings.index_prefix}-{tenant.slug}", tuple(tenant.locales)
+            tenant.id,
+            tenant.slug,
+            f"{settings.index_prefix}-{tenant.slug}",
+            tuple(tenant.locales),
+            tuple(tenant.allowed_domains),
         )
         backend = registry.create_index_backend(settings)
     if not isinstance(backend, Reindexable):

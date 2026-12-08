@@ -1,5 +1,5 @@
 """A tiny synthetic site, query set and fake LLM for the eval harness tests. Nothing here is VIA
-Rail content or collected data: the documents are invented, on example.test."""
+Rail content or collected data: the documents are invented, on example.com."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from aisearch.models import (
 )
 from tests.conftest import bearer
 
-BASE = "https://www.example.test"
+BASE = "https://www.example.com"  # a domain the conftest tenant registers
 DOCS = [
     ("chg:en", "en", "Change a reservation",
      "You can change a reservation online. Change your reservation before departure."),

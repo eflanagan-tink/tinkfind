@@ -8,8 +8,9 @@ Limits of ``docs/api/openapi.yaml`` and where they are enforced:
   well-formed ``Document``: by the request models (``BulkRequest``, ``Document``);
 * request body at most 16 MiB: ``BodyLimitMiddleware`` (``Content-Length``, and the bytes
   actually read when the client sends none);
-* the cleaned body must not be empty, the locale must be one the site serves, ids must be
-  unique within a batch: here, per document. A bulk batch reports such failures in ``rejected``
+* the cleaned body must not be empty, the locale must be one the site serves, the URL host must
+  be one of the site's registered domains (when it has any), ids must be unique within a batch:
+  here, per document. A bulk batch reports such failures in ``rejected``
   and writes the rest; ``PUT`` answers 422.
 """
 
@@ -35,12 +36,14 @@ from aisearch.errors import (
     UnavailableError,
     ValidationProblem,
 )
+from aisearch.extract.urls import host_of
 from aisearch.ingestion.chunking import embedding_text, split_chunks
 from aisearch.ingestion.clean import clean_body, clean_title
 from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, IndexSpec
 from aisearch.logconfig import get_logger
 from aisearch.models import Chunk, Document, SiteRef, UpsertResult
 from aisearch.services import Services
+from aisearch.tenants.domains import host_allowed
 
 log = get_logger(__name__)
 
@@ -72,6 +75,17 @@ def prepare(document: Document, site: SiteRef, *, prefix: str = "") -> _Prepared
                 {
                     "pointer": f"{prefix}/locale",
                     "detail": f"This site accepts: {', '.join(site.locales)}.",
+                }
+            ]
+        )
+    if site.allowed_domains and not host_allowed(
+        host_of(document.url).rstrip("."), site.allowed_domains
+    ):
+        raise DocumentRejected(
+            [
+                {
+                    "pointer": f"{prefix}/url",
+                    "detail": "The host is not one of the site's registered domains.",
                 }
             ]
         )

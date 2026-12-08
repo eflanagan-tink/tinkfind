@@ -255,6 +255,9 @@ class SiteRef:
     slug: str
     index_alias: str
     locales: tuple[str, ...] = ()
+    # Registered domains (exact hosts, ``*.example.com`` for subdomains only). Empty = no
+    # restriction on document URLs.
+    allowed_domains: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

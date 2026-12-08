@@ -155,6 +155,80 @@ async def test_a_locale_the_site_does_not_serve_is_rejected_per_document(app: Fa
     assert result.rejected[0].problem.errors[0].pointer == "/documents/1/locale"
 
 
+# --- the url host must be a registered domain ---
+
+
+async def test_a_foreign_url_host_is_422_with_the_url_pointer(
+    client: httpx.AsyncClient, tenant: TenantKeys, app: FastAPI
+) -> None:
+    foreign = TICKETS | {"url": "https://evil.example.net/fr/billets"}
+    response = await client.put("/v1/documents/1%3Afr", json=foreign, headers=bearer(tenant.secret))
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["pointer"] == "/url"
+    assert not memory(app).sites.get("aisearch-demo")
+
+
+async def test_a_foreign_url_host_is_rejected_per_document_in_a_batch(
+    client: httpx.AsyncClient, tenant: TenantKeys, app: FastAPI
+) -> None:
+    batch = {
+        "generation": "g",
+        "documents": [TICKETS, BAGGAGE | {"url": "https://evil.example.net/bagages"}],
+    }
+    response = await client.post("/v1/documents:bulk", json=batch, headers=bearer(tenant.secret))
+    assert response.status_code == 200
+    result = response.json()
+    assert result["accepted"] == 1
+    assert result["rejected"][0]["index"] == 1
+    assert result["rejected"][0]["problem"]["errors"][0]["pointer"] == "/documents/1/url"
+    assert {s.chunk.document_id for s in memory(app).sites["aisearch-demo"].values()} == {"1:fr"}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.example.com/fr/billets",  # registered host
+        "https://WWW.Example.COM:8443/fr/billets",  # case and port do not matter
+        "https://www.example.com./fr/billets",  # trailing dot (fully qualified)
+        "https://shop.demo.test/fr/billets",  # "*.demo.test" covers subdomains
+    ],
+)
+async def test_a_registered_host_or_wildcard_subdomain_is_accepted(
+    client: httpx.AsyncClient, tenant: TenantKeys, url: str
+) -> None:
+    response = await client.put(
+        "/v1/documents/1%3Afr", json=TICKETS | {"url": url}, headers=bearer(tenant.secret)
+    )
+    assert response.status_code == 201
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://demo.test/fr/billets",  # "*.demo.test" is subdomains only
+        "https://evildemo.test/fr/billets",  # a suffix is not a subdomain
+        "https://www.example.com.evil.net/fr/billets",
+        "https://www.example.com@evil.net/fr/billets",  # the host is after the "@"
+    ],
+)
+async def test_a_look_alike_host_is_rejected(
+    client: httpx.AsyncClient, tenant: TenantKeys, url: str
+) -> None:
+    response = await client.put(
+        "/v1/documents/1%3Afr", json=TICKETS | {"url": url}, headers=bearer(tenant.secret)
+    )
+    assert response.status_code == 422
+    assert response.json()["errors"][0]["pointer"] == "/url"
+
+
+async def test_a_site_without_registered_domains_accepts_any_url_host(app: FastAPI) -> None:
+    site = SiteRef("t", "open", "aisearch-open", ("fr", "en"))
+    foreign = TICKETS | {"url": "https://anywhere.example.net/fr/billets"}
+    result = await IngestionService(services_of(app)).bulk_upsert(site, "g", [foreign])
+    assert result.accepted == 1
+    assert not result.rejected
+
+
 async def test_reindex_completion_deletes_stale_and_is_idempotent(
     client: httpx.AsyncClient, tenant: TenantKeys
 ) -> None:
