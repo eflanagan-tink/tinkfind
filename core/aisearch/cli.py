@@ -195,13 +195,7 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, Reindexable]:
     with _service() as service:
         settings = load_settings()
         tenant = service.get_tenant(ref)
-        site = SiteRef(
-            tenant.id,
-            tenant.slug,
-            f"{settings.index_prefix}-{tenant.slug}",
-            tuple(tenant.locales),
-            tuple(tenant.allowed_domains),
-        )
+        site = SiteRef.from_tenant(tenant, settings.index_prefix)
         backend = registry.create_index_backend(settings)
     if not isinstance(backend, Reindexable):
         raise _fail("The index commands need INDEX_BACKEND=elasticsearch.", 2)

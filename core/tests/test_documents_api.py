@@ -158,16 +158,6 @@ async def test_a_locale_the_site_does_not_serve_is_rejected_per_document(app: Fa
 # --- the url host must be a registered domain ---
 
 
-async def test_a_foreign_url_host_is_422_with_the_url_pointer(
-    client: httpx.AsyncClient, tenant: TenantKeys, app: FastAPI
-) -> None:
-    foreign = TICKETS | {"url": "https://evil.example.net/fr/billets"}
-    response = await client.put("/v1/documents/1%3Afr", json=foreign, headers=bearer(tenant.secret))
-    assert response.status_code == 422
-    assert response.json()["errors"][0]["pointer"] == "/url"
-    assert not memory(app).sites.get("aisearch-demo")
-
-
 async def test_a_foreign_url_host_is_rejected_per_document_in_a_batch(
     client: httpx.AsyncClient, tenant: TenantKeys, app: FastAPI
 ) -> None:
@@ -205,13 +195,14 @@ async def test_a_registered_host_or_wildcard_subdomain_is_accepted(
 @pytest.mark.parametrize(
     "url",
     [
+        "https://evil.example.net/fr/billets",  # plainly foreign
         "https://demo.test/fr/billets",  # "*.demo.test" is subdomains only
         "https://evildemo.test/fr/billets",  # a suffix is not a subdomain
         "https://www.example.com.evil.net/fr/billets",
         "https://www.example.com@evil.net/fr/billets",  # the host is after the "@"
     ],
 )
-async def test_a_look_alike_host_is_rejected(
+async def test_a_foreign_or_look_alike_host_is_422_with_the_url_pointer(
     client: httpx.AsyncClient, tenant: TenantKeys, url: str
 ) -> None:
     response = await client.put(

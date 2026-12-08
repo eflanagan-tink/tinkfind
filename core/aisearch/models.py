@@ -16,7 +16,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import (
@@ -27,6 +27,9 @@ from pydantic import (
     ValidationInfo,
     field_validator,
 )
+
+if TYPE_CHECKING:
+    from aisearch.tenants.models import Tenant
 
 # --- Scalars of the contract ---
 
@@ -258,6 +261,17 @@ class SiteRef:
     # Registered domains (exact hosts, ``*.example.com`` for subdomains only). Empty = no
     # restriction on document URLs.
     allowed_domains: tuple[str, ...] = ()
+
+    @classmethod
+    def from_tenant(cls, tenant: Tenant, index_prefix: str) -> SiteRef:
+        """The site of a stored tenant, addressed by its alias ``{index_prefix}-{slug}``."""
+        return cls(
+            tenant.id,
+            tenant.slug,
+            f"{index_prefix}-{tenant.slug}",
+            tuple(tenant.locales),
+            tuple(tenant.allowed_domains),
+        )
 
 
 @dataclass(frozen=True, slots=True)

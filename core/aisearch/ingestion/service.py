@@ -36,14 +36,13 @@ from aisearch.errors import (
     UnavailableError,
     ValidationProblem,
 )
-from aisearch.extract.urls import host_of
 from aisearch.ingestion.chunking import embedding_text, split_chunks
 from aisearch.ingestion.clean import clean_body, clean_title
 from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, IndexSpec
 from aisearch.logconfig import get_logger
 from aisearch.models import Chunk, Document, SiteRef, UpsertResult
 from aisearch.services import Services
-from aisearch.tenants.domains import host_allowed
+from aisearch.tenants.domains import host_allowed, origin_host
 
 log = get_logger(__name__)
 
@@ -78,9 +77,7 @@ def prepare(document: Document, site: SiteRef, *, prefix: str = "") -> _Prepared
                 }
             ]
         )
-    if site.allowed_domains and not host_allowed(
-        host_of(document.url).rstrip("."), site.allowed_domains
-    ):
+    if site.allowed_domains and not host_allowed(origin_host(document.url), site.allowed_domains):
         raise DocumentRejected(
             [
                 {
