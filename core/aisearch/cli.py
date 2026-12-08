@@ -478,7 +478,12 @@ def crawl(
         str | None, typer.Option(help="Generation id (default: UTC time)")
     ] = None,
     max_error_ratio: Annotated[
-        float, typer.Option(min=0, max=1, help="Skip completing if more pages than this failed")
+        float,
+        typer.Option(
+            min=0,
+            max=1,
+            help="Skip completing if more than this share of pages failed or were rejected",
+        ),
     ] = 0.05,
     dry_run: Annotated[
         Path | None,
@@ -589,7 +594,12 @@ def drupal_import(
         str | None, typer.Option(help="Generation id (default: UTC time)")
     ] = None,
     max_error_ratio: Annotated[
-        float, typer.Option(min=0, max=1, help="Skip completing if more nodes than this failed")
+        float,
+        typer.Option(
+            min=0,
+            max=1,
+            help="Skip completing if more than this share of nodes failed or were rejected",
+        ),
     ] = 0.05,
     dry_run: Annotated[
         Path | None,

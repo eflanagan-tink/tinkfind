@@ -229,7 +229,8 @@ What it does and honours:
   (`--since`: sitemaps and URLs with an older `lastmod` are not fetched, other pages are asked with
   `If-Modified-Since`) never completes. A full crawl is **not** completed, and the command says why, when its result may
   be partial: a sitemap that could not be read, `--max-pages` hit, more than `--max-error-ratio` (5%) of pages failing
-  with a server or network error, or no documents at all.
+  with a server or network error, more than the same ratio of documents rejected by the core (for example a URL host
+  outside the site's registered domains), or no documents at all.
 - **Secrets and logs:** the key is read from the environment or a file and sent only as `Authorization: Bearer`. Plain
   `http://` to a non-local core is refused (`--allow-insecure-http` overrides). Logs carry counts and URLs, never bodies
   or keys. The core limits bulk calls per site (10 a minute by default); a 429 is retried after `Retry-After`.
@@ -260,7 +261,7 @@ export AISEARCH_SITE_KEY=aisk_...            # unless --dry-run
 Options: `--db-url` (or `DRUPAL_DB_URL`), `--db-password-env`, `--bundle` (repeat; default: every mapped type but `text` and
 `webform`), `--locale`, `--since`, `--batch-size`, `--generation`, `--max-error-ratio`, `--dry-run`. It reuses
 `aisearch/connectors/push.py`, so generations behave as for `crawl`: a full import completes its generation and deletes
-what it did not see; `--since`, a subset of `--bundle` or `--locale`, a dry run, or a failed read never complete. All
+what it did not see; `--since`, a subset of `--bundle` or `--locale`, a dry run, a failed read, or too many documents rejected by the core (`--max-error-ratio`) never complete. All
 reads happen before the first document is sent, in one read-only snapshot.
 
 - **Ids and URLs:** `{nid}:{langcode}`; base URL + `/{langcode}` + the path alias (or `/node/{nid}`).

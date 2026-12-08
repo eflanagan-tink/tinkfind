@@ -399,6 +399,7 @@ class FakeCore:
         self.completed: dict[str, int] = {}
         self.calls: list[tuple[str, str]] = []  # (kind, generation) in order
         self.rejected_ids: set[str] = set()
+        self.reject_all = False
         self.throttle_first_bulk = False
 
     def dispatch(self, request: Request) -> Reply:
@@ -417,7 +418,7 @@ class FakeCore:
             accepted, rejected = 0, []
             for index, raw in enumerate(body["documents"]):
                 document = Document.model_validate(raw)  # the real contract
-                if document.id in self.rejected_ids:
+                if self.reject_all or document.id in self.rejected_ids:
                     rejected.append({"index": index, "id": document.id, "problem": {"title": "x"}})
                     continue
                 self.store[document.id] = generation
@@ -510,6 +511,19 @@ async def test_bulk_retries_a_429_and_reports_rejections(site: LocalServer, core
     summary = await push(site, core, batch_size=500)  # one batch; the 429 came first
     assert (summary.batches, summary.documents) == (1, 7)
     assert (summary.accepted, summary.rejected) == (6, 1)
+
+
+async def test_a_full_crawl_the_core_rejects_does_not_delete_anything(
+    site: LocalServer, core: FakeCore
+):
+    core.reject_all = True  # for example, every URL host is outside the site's registered domains
+    summary = await push(site, core)
+
+    assert (summary.documents, summary.accepted, summary.rejected) == (7, 0, 7)
+    assert not summary.completed
+    assert "7 of 7 documents were rejected by the core" in summary.not_completed
+    assert ("complete", "20261203T150000Z") not in core.calls
+    assert "stale0000:fr" in core.store
 
 
 async def test_a_refused_batch_stops_the_run_with_a_clear_error(site: LocalServer, core: FakeCore):

@@ -221,4 +221,8 @@ def _completion_blockers(
         reasons.append(f"{failures} of {report.attempted} pages failed to load")
     if summary.documents == 0:
         reasons.append("no documents were found")
+    elif summary.rejected / summary.documents > max_error_ratio:
+        reasons.append(
+            f"{summary.rejected} of {summary.documents} documents were rejected by the core"
+        )
     return reasons
