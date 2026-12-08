@@ -349,7 +349,7 @@ Decided by the project owner, 2026-12-03. Phase 1 is developed locally, with the
 | --- | --- | --- |
 | Elasticsearch | Docker, official image | Section 4.3 |
 | Core service | Local Python virtualenv, no container | Section 4.2 |
-| Tenants and API keys | MariaDB in Docker, official `mariadb` image pinned to an LTS (12.3.x), `utf8mb4`, `READ-COMMITTED`, published on 127.0.0.1 only; SQLite file as a fallback (and in-memory SQLite in the tests) | MariaDB, through the same DB layer |
+| Tenants and API keys | MariaDB in Docker (LTS), SQLite as a fallback (core/README.md, Setup) | MariaDB, through the same DB layer |
 | Rate-limit counters | In memory, single process | Redis, behind an interface |
 | LLM | Claude through the Anthropic API (ADR-0004): official `anthropic` SDK, default model `claude-opus-5-5`, configurable per site, streaming, `output_config.effort` `low`. API key from the local environment, never committed. | Same provider, key from Vault; in-house LLM later through the same interface |
 | Embedder | bge-m3 on CPU (`EMBEDDER=bge-m3`: dense, 1,024 dimensions, CPU-only PyTorch, model from the local Hugging Face cache; approved 2026-12-04). The deterministic feature-hashing stand-in stays selectable for tests and quick runs | bge-m3, weights from Artifactory loaded from a mounted path in offline mode (section 4.4, core/README.md) |
@@ -359,7 +359,7 @@ Decided by the project owner, 2026-12-03. Phase 1 is developed locally, with the
 
 Rules for the local stack:
 
-- The DB layer and the rate limiter sit behind interfaces, so SQLite versus MariaDB and in-memory versus Redis are configuration. Local MariaDB is a throwaway developer database (app user `aisearch@%`, passwords from the git-ignored `.env`), not the hosted account model (`{env}_{client}_{app}`, Vault, DDL by a separate migration user). Existing tenants and keys in `core/aisearch.db` are not migrated: recreate them. MariaDB `DATETIME` stores whole seconds. A single process shares one in-memory counter, so the local limiter does not test multi-node behaviour: that is asserted in a hosted environment.
+- The DB layer and the rate limiter sit behind interfaces, so SQLite versus MariaDB and in-memory versus Redis are configuration. A single process shares one in-memory counter, so the local limiter does not test multi-node behaviour: that is asserted in a hosted environment.
 - The local `admin` / `admin` seed is only created when the environment is `local`. A test checks that QA, PP and PROD configuration with a default or empty admin password fails to start.
 - Eval results with the stand-in reranker (or the hashing embedder), and with content-derived queries, are not representative. Relevance and latency targets are not asserted locally (section 7.2).
 - Queries are redacted for PII before they reach the Anthropic API, also in development (governance section 6). Use public content only.
