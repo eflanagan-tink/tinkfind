@@ -1,5 +1,6 @@
-# Local development stack: Elasticsearch only. The core service runs on the
-# host (see core/README.md); nothing else runs in Docker.
+# Local development stack: Elasticsearch (search index) and MariaDB (tenants and
+# API keys, the same engine as the hosted environments). The core service runs on
+# the host (see core/README.md); nothing else runs in Docker.
 #
 # Security is ON: the `elastic` superuser password comes from ELASTIC_PASSWORD
 # in the git-ignored .env (generate it with scripts/init-env.sh). We keep
@@ -7,6 +8,14 @@
 # exercise the same credential path as INT/QA/PP/PROD, and nothing else on the
 # machine can read or wipe the index without the password. TLS is off for the
 # HTTP layer (single local node), and the port is published on 127.0.0.1 only.
+#
+# MariaDB follows the same rules: root and the `aisearch` app user get their
+# passwords from MARIADB_ROOT_PASSWORD and MARIADB_PASSWORD in .env, and the port
+# is published on 127.0.0.1 only. The image creates the `aisearch` database and
+# user on the first start of an empty volume; changing a password in .env later
+# does not change it in the volume (see core/README.md). The version is a MariaDB
+# LTS branch (12.3, supported to 2029-06); only LTS branches reach the hosted
+# environments.
 services:
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:9.3.0
@@ -42,5 +51,31 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  mariadb:
+    image: mariadb:12.3.4
+    container_name: aisearch-mariadb
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?run scripts/init-env.sh to create .env}
+      MARIADB_DATABASE: aisearch
+      MARIADB_USER: aisearch
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?run scripts/init-env.sh to create .env}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --transaction-isolation=READ-COMMITTED
+      - --local-infile=0
+    ports:
+      - "127.0.0.1:${MARIADB_PORT:-3306}:3306"
+    volumes:
+      - aisearch-mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
 volumes:
   aisearch-es-data:
+  aisearch-mariadb-data:

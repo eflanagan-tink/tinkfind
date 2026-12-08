@@ -1,9 +1,9 @@
 """Database plumbing: engine, sessions and the declarative base.
 
-The URL comes from configuration so the same code runs on SQLite locally and on
-MariaDB later. Schema changes after the first release need migrations (Alembic);
-until then ``create_all`` runs at startup only when ``APP_ENV=local``, and
-``python -m aisearch.cli init-db`` creates the tables elsewhere.
+The URL comes from configuration so the same code runs on MariaDB (local Docker and
+hosted) and on SQLite (tests, and a local fallback). Schema changes after the first release
+need migrations (Alembic); until then ``create_all`` runs at startup only when
+``APP_ENV=local``, and ``python -m aisearch.cli init-db`` creates the tables elsewhere.
 """
 
 from __future__ import annotations

@@ -47,8 +47,9 @@ Decisions of the project owner, 2026-12-03. The ADR statuses stay `Proposed` unt
 | 2026-12-03 | Cost assumption: Opus 5.5 at $4 per million input and $20 per million output tokens. | governance 3, targets.md |
 | 2026-12-03 | Embeddings (interim): no model download yet. Development uses a feature-hashing stand-in embedder (1,024 dimensions) and a no-op or lexical stand-in reranker. bge-m3 and bge-reranker-v2-m3 stay the targets, adopted when the owner approves the download. Stand-in results are not representative. | ADR-0002, hosting 12 |
 | 2026-12-04 | Embeddings: the owner approved CPU-only PyTorch (PyTorch's index), the Hugging Face model BAAI/bge-m3 and `transformers` for local development. `EMBEDDER=bge-m3` runs the real embedder on CPU; the reranker stays the lexical stand-in (bge-reranker-v2-m3 is not approved). Switching an existing site is `index reembed` then `index switch-alias`. | ADR-0002, hosting 12, core/README.md |
-| 2026-12-03 | Local development stack: only Elasticsearch in Docker, the core in a Python virtualenv, tenants and API keys in SQLite (MariaDB when hosted), in-memory rate limits (Redis when hosted). | hosting 12 |
+| 2026-12-03 | Local development stack: only Elasticsearch in Docker (tenant store superseded: see 2026-12-08), the core in a Python virtualenv, tenants and API keys in SQLite (MariaDB when hosted), in-memory rate limits (Redis when hosted). | hosting 12 |
 | 2026-12-03 | Refusal rows: synthetic, written from the local instance's content (follows from the VIA Rail decision). | eval/README.md |
+| 2026-12-08 | Local tenant and API-key store moves from SQLite to MariaDB in Docker (official image, LTS 12.3), to match the hosted environments. SQLite stays for the tests (in-memory) and as a documented fallback. Existing tenants and keys in `core/aisearch.db` are not migrated: recreate them. MariaDB `DATETIME` keeps whole seconds. | hosting 12 |
 
 ## Open decisions
 
