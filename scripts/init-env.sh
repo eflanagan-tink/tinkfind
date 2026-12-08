@@ -37,7 +37,10 @@ ensure MARIADB_PASSWORD "$(gen)"
 # them: the old default is deleted and the new line appended, not edited in place.
 sqlite_default='DATABASE_URL=sqlite:///./aisearch.db'
 if ! grep -q '^DATABASE_URL=' "${env_file}" || grep -qxF "${sqlite_default}" "${env_file}"; then
-  sed -i '\|^DATABASE_URL=sqlite:///\./aisearch\.db$|d' "${env_file}"
+  tmp="$(mktemp)"
+  trap 'rm -f "${tmp}"' EXIT
+  grep -vxF "${sqlite_default}" "${env_file}" > "${tmp}" || true   # no match left is not an error
+  cat "${tmp}" > "${env_file}"                                     # in place: keeps the file's mode
   echo 'DATABASE_URL=mysql+pymysql://aisearch:${MARIADB_PASSWORD}@127.0.0.1:${MARIADB_PORT}/aisearch?charset=utf8mb4' >> "${env_file}"
   echo "DATABASE_URL now points at the local MariaDB. Tenants in core/aisearch.db are not migrated (core/README.md)."
 fi

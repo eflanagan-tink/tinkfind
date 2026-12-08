@@ -49,10 +49,10 @@ services:
     image: mariadb:12.3.4
     container_name: aisearch-mariadb
     environment:
-      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?run scripts/init-env.sh to create .env}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?run scripts/init-env.sh (it adds the MariaDB settings to an existing .env)}
       MARIADB_DATABASE: aisearch
       MARIADB_USER: aisearch
-      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?run scripts/init-env.sh to create .env}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?run scripts/init-env.sh (it adds the MariaDB settings to an existing .env)}
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
