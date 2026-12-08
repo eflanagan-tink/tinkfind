@@ -113,7 +113,9 @@ curl -u admin:admin -X POST localhost:8000/admin/tenants -H 'content-type: appli
 
 Key rules (openapi.yaml): the secret key goes in `Authorization: Bearer`, never in a browser. The public key
 goes in `X-Search-Key`, works on `/v1/search` and `/v1/answer` only, and only from an `Origin` (or `Referer`)
-on the site's domains. `*.example.com` matches subdomains only; register the bare domain too.
+on the site's domains. `*.example.com` matches subdomains only; register the bare domain too. The same list
+restricts document URLs: once a site has any domain, a document whose `url` host is not on it is rejected (422),
+so register the content's hosts as well as the widget's origins.
 
 Outside `APP_ENV=local` the tables are not created at startup: run `python -m aisearch.cli init-db` once.
 
@@ -150,11 +152,13 @@ A query-string parameter is deliberately not supported: it would reach the serve
 `localStorage`. The page has a strict CSP (the one inline script is allowed by hash) and escapes the site name.
 
 The key only works from a registered domain, and the demo's origin is `localhost` or `127.0.0.1`, so register both on the
-demo site (the option replaces the list, so repeat the existing domains):
+demo site (the option replaces the list, so repeat the existing domains). The list also restricts document URLs, so add
+the host of the content you index (here `www.example.com`; for the local VIA Rail import, `via-rail-website.ddev.site`),
+or every document is rejected:
 
 ```bash
-.venv/bin/python -m aisearch.cli tenant create "Demo" -d localhost -d 127.0.0.1 --public-key
-.venv/bin/python -m aisearch.cli tenant update demo -d demo.example.com -d localhost -d 127.0.0.1   # an existing site
+.venv/bin/python -m aisearch.cli tenant create "Demo" -d www.example.com -d localhost -d 127.0.0.1 --public-key
+.venv/bin/python -m aisearch.cli tenant update demo -d demo.example.com -d www.example.com -d localhost -d 127.0.0.1   # an existing site
 .venv/bin/uvicorn aisearch.app:create_app --factory --no-proxy-headers --port 8000
 # index something (crawl, or PUT /v1/documents), then open
 #   http://127.0.0.1:8000/demo/demo#public-key=aipk_...

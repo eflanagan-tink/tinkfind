@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Iterable
 
@@ -28,10 +29,16 @@ def normalize_domain(value: str) -> str:
 
 
 def origin_host(origin: str | None) -> str | None:
-    """Host of an ``Origin`` or ``Referer`` header value, lower-cased; None if unusable
-    (absent, the literal ``null``, or not an http(s) URL)."""
+    """Host of an ``Origin`` or ``Referer`` header value (or of a document URL), lower-cased,
+    a non-ASCII name in its ``xn--`` form as domains are registered; None if unusable (absent,
+    the literal ``null``, or not an http(s) URL)."""
     url = normalize_url(origin) if origin else None  # None unless an absolute http(s) URL
-    return host_of(url).rstrip(".") or None if url else None
+    host = host_of(url).rstrip(".") if url else ""
+    if host and not host.isascii():
+        # Not a valid IDN: kept as is, so it matches no registered domain.
+        with contextlib.suppress(UnicodeError):
+            host = host.encode("idna").decode("ascii")
+    return host or None
 
 
 def host_allowed(host: str | None, allowed_domains: Iterable[str]) -> bool:

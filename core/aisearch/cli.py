@@ -476,7 +476,10 @@ def crawl(
         typer.Option(
             min=0,
             max=1,
-            help="Skip completing if more than this share of pages failed or were rejected",
+            help=(
+                "Skip completing if more than this share of pages failed,"
+                " or of documents were rejected"
+            ),
         ),
     ] = 0.05,
     dry_run: Annotated[
@@ -592,7 +595,10 @@ def drupal_import(
         typer.Option(
             min=0,
             max=1,
-            help="Skip completing if more than this share of nodes failed or were rejected",
+            help=(
+                "Skip completing if more than this share of nodes failed,"
+                " or of documents were rejected"
+            ),
         ),
     ] = 0.05,
     dry_run: Annotated[

@@ -212,6 +212,27 @@ async def test_a_foreign_or_look_alike_host_is_422_with_the_url_pointer(
     assert response.json()["errors"][0]["pointer"] == "/url"
 
 
+async def test_a_url_without_a_usable_host_says_so(
+    client: httpx.AsyncClient, tenant: TenantKeys
+) -> None:
+    url = "https://www.example.com:99999/fr/billets"  # passes the schema, but no valid port
+    response = await client.put(
+        "/v1/documents/1%3Afr", json=TICKETS | {"url": url}, headers=bearer(tenant.secret)
+    )
+    assert response.status_code == 422
+    error = response.json()["errors"][0]
+    assert error["pointer"] == "/url"
+    assert "no usable host" in error["detail"]
+
+
+async def test_a_unicode_host_matches_its_registered_xn_form(app: FastAPI) -> None:
+    site = SiteRef("t", "idn", "aisearch-idn", ("fr", "en"), ("xn--exmple-cua.com",))
+    unicode_host = TICKETS | {"url": "https://exämple.com/fr/billets"}
+    result = await IngestionService(services_of(app)).bulk_upsert(site, "g", [unicode_host])
+    assert result.accepted == 1
+    assert not result.rejected
+
+
 async def test_a_site_without_registered_domains_accepts_any_url_host(app: FastAPI) -> None:
     site = SiteRef("t", "open", "aisearch-open", ("fr", "en"))
     foreign = TICKETS | {"url": "https://anywhere.example.net/fr/billets"}

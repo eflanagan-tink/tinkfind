@@ -77,15 +77,15 @@ def prepare(document: Document, site: SiteRef, *, prefix: str = "") -> _Prepared
                 }
             ]
         )
-    if site.allowed_domains and not host_allowed(origin_host(document.url), site.allowed_domains):
-        raise DocumentRejected(
-            [
-                {
-                    "pointer": f"{prefix}/url",
-                    "detail": "The host is not one of the site's registered domains.",
-                }
-            ]
-        )
+    if site.allowed_domains:
+        host = origin_host(document.url)
+        if not host_allowed(host, site.allowed_domains):
+            detail = (
+                "The host is not one of the site's registered domains."
+                if host
+                else "The URL has no usable host (check the host and port)."
+            )
+            raise DocumentRejected([{"pointer": f"{prefix}/url", "detail": detail}])
     title = clean_title(document.title)
     if not title:
         raise DocumentRejected(
