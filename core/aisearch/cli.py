@@ -17,14 +17,14 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Protocol
 
 import typer
 
 from aisearch.config import Settings, load_settings
 from aisearch.db import create_tables, make_engine, make_session_factory, session_scope, utcnow
 from aisearch.errors import AppError, ConfigError
-from aisearch.interfaces import IndexBackend, Inspectable, Reindexable
+from aisearch.interfaces import Inspectable, Reindexable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
 from aisearch.tenants.models import Tenant
 from aisearch.tenants.service import IssuedKey, TenantService
@@ -164,29 +164,30 @@ def tenant_check(
     """
     from aisearch import registry
     from aisearch.logconfig import configure_logging
-    from aisearch.tenants.integrity import check_indexes, check_store, site_refs
+    from aisearch.tenants.integrity import check_indexes, check_store, load_sites, site_refs
 
     # Logs go to stderr: stdout is the report.
     configure_logging(os.environ.get("LOG_LEVEL", "WARNING"), stream=sys.stderr)
     with _service() as service:
         settings = load_settings()
-        findings = check_store(service.session, site)
-        sites = site_refs(service.session, settings.index_prefix, site)
+        stored = load_sites(service.session, site)
+        findings = check_store(service.session, stored, orphans=site is None)
+        sites = site_refs(stored, settings.index_prefix)
 
-    skipped = "--no-index" if no_index else None
-    if not no_index:
+    if no_index:
+        skipped: str | None = "--no-index"
+    else:
         try:
             backend = registry.create_index_backend(settings)
             model_version = registry.embedder_model_version(settings)
         except ConfigError as exc:
             raise _fail(str(exc), 2) from exc
 
-        async def main() -> None:
-            nonlocal skipped
+        async def main() -> str | None:
+            """Add the index findings; the reason when the backend cannot be checked."""
             async with _index_run(backend):
                 if not isinstance(backend, Inspectable):
-                    skipped = "they need INDEX_BACKEND=elasticsearch"
-                    return
+                    return "they need INDEX_BACKEND=elasticsearch"
                 findings.extend(
                     await check_indexes(
                         backend,
@@ -197,8 +198,9 @@ def tenant_check(
                         orphans=site is None,
                     )
                 )
+            return None
 
-        asyncio.run(main())
+        skipped = asyncio.run(main())
 
     findings.sort(key=lambda finding: finding.site or "")
     errors = sum(finding.severity == "error" for finding in findings)
@@ -283,8 +285,12 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, Reindexable]:
     return settings, site, backend
 
 
+class _Closeable(Protocol):
+    async def aclose(self) -> None: ...
+
+
 @asynccontextmanager
-async def _index_run(backend: Reindexable | IndexBackend) -> AsyncIterator[None]:
+async def _index_run(backend: _Closeable) -> AsyncIterator[None]:
     """The index work of a command (``index``, ``tenant check``): a re-index, index or
     configuration error (a bad EMBEDDER, a missing ``ml`` extra) becomes a message and exit code
     1, and the backend is closed whatever happens."""

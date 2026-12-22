@@ -42,7 +42,7 @@ from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, I
 from aisearch.logconfig import get_logger
 from aisearch.models import Chunk, Document, SiteRef, UpsertResult
 from aisearch.services import Services
-from aisearch.tenants.domains import host_allowed, origin_host
+from aisearch.tenants.domains import origin_host
 
 log = get_logger(__name__)
 
@@ -68,7 +68,7 @@ def _pointer(location: Sequence[Any], prefix: str) -> str:
 def prepare(document: Document, site: SiteRef, *, prefix: str = "") -> _Prepared:
     """Clean and chunk one valid document. ``prefix`` is the JSON pointer of the document
     inside the request body. Raises :class:`DocumentRejected`."""
-    if site.locales and document.locale not in site.locales:
+    if not site.accepts_locale(document.locale):
         raise DocumentRejected(
             [
                 {
@@ -77,15 +77,13 @@ def prepare(document: Document, site: SiteRef, *, prefix: str = "") -> _Prepared
                 }
             ]
         )
-    if site.allowed_domains:
-        host = origin_host(document.url)
-        if not host_allowed(host, site.allowed_domains):
-            detail = (
-                "The host is not one of the site's registered domains."
-                if host
-                else "The URL has no usable host (check the host and port)."
-            )
-            raise DocumentRejected([{"pointer": f"{prefix}/url", "detail": detail}])
+    if not site.accepts_url(document.url):
+        detail = (
+            "The host is not one of the site's registered domains."
+            if origin_host(document.url)
+            else "The URL has no usable host (check the host and port)."
+        )
+        raise DocumentRejected([{"pointer": f"{prefix}/url", "detail": detail}])
     title = clean_title(document.title)
     if not title:
         raise DocumentRejected(

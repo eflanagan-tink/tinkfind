@@ -18,23 +18,22 @@ from typing import Literal, get_args
 from sqlalchemy import Text, select, type_coerce
 from sqlalchemy.orm import Session
 
-from aisearch.backends.elasticsearch import SCHEMA_VERSION
 from aisearch.db import utcnow
 from aisearch.errors import NotFoundError
 from aisearch.interfaces import Inspectable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
-from aisearch.tenants.domains import host_allowed, normalize_domain, origin_host
-from aisearch.tenants.keys import KeyKind
+from aisearch.tenants.domains import normalize_domain
+from aisearch.tenants.keys import KeyKind, is_key_hash
 from aisearch.tenants.models import ApiKey, Tenant
 from aisearch.tenants.service import valid_slug
 
 Severity = Literal["error", "warning"]
 
-_KEY_HASH = re.compile(r"[0-9a-f]{64}")
 # A slug outside this set could change the meaning of a request path ("*", "/", "?"), and no
 # index can have been created for most of them: such a site's index is not queried.
 _QUERYABLE_SLUG = re.compile(r"[a-z0-9._-]+")
 _SCAN_BATCH = 500
+_SCAN_FIELDS = ("doc_id", "url", "locale")
 _EXAMPLES = 3
 
 
@@ -47,7 +46,9 @@ class Finding:
 
 
 @dataclass(frozen=True, slots=True)
-class _StoredSite:
+class StoredSite:
+    """A tenant row as :func:`load_sites` reads it."""
+
     id: str
     slug: str
     enabled: bool
@@ -66,7 +67,9 @@ def _json(stored: object) -> object:
         return stored
 
 
-def _stored_sites(session: Session, ref: str | None) -> list[_StoredSite]:
+def load_sites(session: Session, ref: str | None = None) -> list[StoredSite]:
+    """One site (id or slug) or all of them, by slug. Raises :class:`NotFoundError` for an
+    unknown ``ref``."""
     query = select(
         Tenant.id,
         Tenant.slug,
@@ -77,7 +80,7 @@ def _stored_sites(session: Session, ref: str | None) -> list[_StoredSite]:
     if ref is not None:
         query = query.where((Tenant.id == ref) | (Tenant.slug == ref))
     sites = [
-        _StoredSite(tenant_id, str(slug), enabled, _json(domains), _json(locales))
+        StoredSite(tenant_id, str(slug), enabled, _json(domains), _json(locales))
         for tenant_id, slug, enabled, domains, locales in session.execute(query)
     ]
     if ref is not None and not sites:
@@ -85,22 +88,25 @@ def _stored_sites(session: Session, ref: str | None) -> list[_StoredSite]:
     return sites
 
 
-def _strings(value: object) -> tuple[str, ...]:
-    return tuple(v for v in value if isinstance(v, str)) if isinstance(value, list) else ()
+def _strings(value: object) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
-def site_refs(session: Session, index_prefix: str, ref: str | None = None) -> list[SiteRef]:
+def site_refs(sites: Sequence[StoredSite], index_prefix: str) -> list[SiteRef]:
     """The sites as :func:`check_indexes` takes them. Of a damaged domain or locale list only
     the strings are kept (:func:`check_store` reports the damage)."""
     return [
-        SiteRef(
-            site.id,
-            site.slug,
-            f"{index_prefix}-{site.slug}",
-            _strings(site.locales),
-            _strings(site.domains),
+        SiteRef.from_tenant(
+            # Never added to a session: only what names the site's alias and its rules.
+            Tenant(
+                id=site.id,
+                slug=site.slug,
+                locales=_strings(site.locales),
+                allowed_domains=_strings(site.domains),
+            ),
+            index_prefix,
         )
-        for site in _stored_sites(session, ref)
+        for site in sites
     ]
 
 
@@ -117,7 +123,7 @@ def _domain_problem(value: object) -> str | None:
     return None if normalized == value else f"{value!r} should be stored as {normalized!r}"
 
 
-def _check_site(site: _StoredSite) -> list[Finding]:
+def _check_site(site: StoredSite) -> list[Finding]:
     problems: list[tuple[str, str]] = []
     if not valid_slug(site.slug):
         problems.append(("slug-invalid", f"{site.slug!r} is not a valid slug"))
@@ -138,15 +144,17 @@ def _check_site(site: _StoredSite) -> list[Finding]:
     return [Finding("error", code, site.slug, detail) for code, detail in problems]
 
 
-def check_store(session: Session, ref: str | None = None) -> list[Finding]:
-    """Findings in the tenant and key tables, of one site (id or slug) or of all of them, the
-    keys without a site included. Raises :class:`NotFoundError` for an unknown ``ref``. A key
-    hash is never part of a finding, nor is a bad ``kind`` (it could hold a misplaced hash)."""
-    sites = {site.id: site for site in _stored_sites(session, ref)}
-    findings = [finding for site in sites.values() for finding in _check_site(site)]
+def check_store(
+    session: Session, stored: Sequence[StoredSite], *, orphans: bool = True
+) -> list[Finding]:
+    """Findings in the rows of the ``stored`` sites and of their keys. ``orphans`` also reports
+    the keys of no site: only for when ``stored`` is every site. A key hash is never part of a
+    finding, nor is a bad ``kind`` (it could hold a misplaced hash)."""
+    sites = {site.id: site for site in stored}
+    findings = [finding for site in stored for finding in _check_site(site)]
 
     keys = select(ApiKey)
-    if ref is not None:
+    if not orphans:
         keys = keys.where(ApiKey.tenant_id.in_(sites))
     now = utcnow()
     with_secret: set[str] = set()
@@ -159,7 +167,7 @@ def check_store(session: Session, ref: str | None = None) -> list[Finding]:
         if key.kind not in get_args(KeyKind):
             detail = f"key {key.id}: the kind is neither 'secret' nor 'public'"
             findings.append(Finding("error", "key-malformed", slug, detail))
-        if not (isinstance(key.key_hash, str) and _KEY_HASH.fullmatch(key.key_hash)):
+        if not is_key_hash(key.key_hash):
             detail = f"key {key.id}: the stored hash is not 64 lowercase hex characters"
             findings.append(Finding("error", "key-malformed", slug, detail))
         if key.kind == "secret" and key.is_active(now):
@@ -192,19 +200,17 @@ class _Tally:
 async def _check_chunks(
     backend: Inspectable, site: SiteRef, indexes: Sequence[str]
 ) -> list[Finding]:
-    """Chunks the ingestion rules would now refuse (:func:`aisearch.ingestion.service.prepare`:
-    a site without domains or locales does not restrict them)."""
+    """Chunks the ingestion rules would now refuse."""
     hosts, locales = _Tally(), _Tally()
     for index in indexes:  # one by one: a sort across indexes could skip tied chunks
-        async for rows in backend.scan_chunks(index, batch_size=_SCAN_BATCH):
+        scan = backend.scan_chunks(index, batch_size=_SCAN_BATCH, fields=_SCAN_FIELDS)
+        async for rows in scan:
             for _, stored in rows:
                 document_id = str(stored.get("doc_id"))
-                if site.allowed_domains:
-                    url = stored.get("url")
-                    host = origin_host(url) if isinstance(url, str) else None
-                    if not host_allowed(host, site.allowed_domains):
-                        hosts.add(document_id)
-                if site.locales and stored.get("locale") not in site.locales:
+                url = stored.get("url")
+                if not site.accepts_url(url if isinstance(url, str) else None):
+                    hosts.add(document_id)
+                if not site.accepts_locale(stored.get("locale")):
                     locales.add(document_id)
     return [
         Finding(
@@ -219,13 +225,6 @@ async def _check_chunks(
         )
         if tally.chunks
     ]
-
-
-def _named_for(index: str, alias: str) -> bool:
-    """Whether the name alone makes ``index`` the site's: its generations, or one of its chunk
-    indexes (any model, so those kept for a rollback too). Not a prefix match on the alias:
-    ``foo`` must not claim the indexes of ``foo-bar``."""
-    return index == f"{alias}-generations" or index.startswith(f"{alias}-v{SCHEMA_VERSION}-")
 
 
 async def check_indexes(
@@ -262,8 +261,7 @@ async def check_indexes(
     if orphans:
         findings += [
             Finding("warning", "index-orphan", None, f"{index} belongs to no site")
-            for index in await backend.list_indexes(f"{prefix}-*")
+            for index in await backend.unowned_indexes(prefix, sites)
             if index not in behind_alias
-            and not any(_named_for(index, site.index_alias) for site in sites)
         ]
     return findings

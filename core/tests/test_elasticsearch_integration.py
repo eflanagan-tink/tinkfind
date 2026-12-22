@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -527,6 +527,28 @@ async def test_reembed_refuses_the_model_already_live_and_a_site_without_an_inde
         await reembed_site(backend, ALT, nobody)
 
 
+def index_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prefix: str, embedder: str
+) -> Callable[..., Awaitable[Result]]:
+    """The CLI on a throwaway tenant store and the test's index prefix."""
+    environment = {
+        "DATABASE_URL": f"sqlite:///{tmp_path}/tenants.db",
+        "INDEX_PREFIX": prefix,
+        "INDEX_BACKEND": "elasticsearch",
+        "EMBEDDER": embedder,
+        "LOG_LEVEL": "WARNING",
+    }
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    runner = CliRunner()
+
+    async def run(*args: str) -> Result:
+        # The CLI runs its own event loop, so it runs in a thread, away from the test's.
+        return await asyncio.to_thread(runner.invoke, cli_app, list(args))
+
+    return run
+
+
 async def test_the_cli_reembeds_and_switches(
     backend: ElasticsearchIndexBackend,
     site: SiteRef,
@@ -535,43 +557,30 @@ async def test_the_cli_reembeds_and_switches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry.EMBEDDERS["alt"] = lambda _settings: ALT
-    environment = {
-        "DATABASE_URL": f"sqlite:///{tmp_path}/tenants.db",
-        "INDEX_PREFIX": prefix,
-        "INDEX_BACKEND": "elasticsearch",
-        "EMBEDDER": "alt",
-        "LOG_LEVEL": "WARNING",
-    }
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
-    runner = CliRunner()
+    run = index_cli(monkeypatch, tmp_path, prefix, "alt")
 
-    def run(*args: str) -> Result:
-        # The CLI runs its own event loop, so it runs in a thread, away from the test's.
-        return runner.invoke(cli_app, list(args))
-
-    created = await asyncio.to_thread(run, "tenant", "create", "Backend", "--slug", "bk")
+    created = await run("tenant", "create", "Backend", "--slug", "bk")
     assert created.exit_code == 0, created.output
     live = await seed(backend, site)
     target = index_name(site.index_alias, ALT.model_version)
 
-    copied = await asyncio.to_thread(run, "index", "reembed", "bk")
+    copied = await run("index", "reembed", "bk")
     assert copied.exit_code == 0, copied.output
     assert f"3 chunks of {live} embedded with {ALT.model_version} into {target}" in copied.output
     assert await backend.alias_indexes(site) == [live]
 
-    switched = await asyncio.to_thread(run, "index", "switch-alias", "bk")
+    switched = await run("index", "switch-alias", "bk")
     assert switched.exit_code == 0, switched.output
     assert f"now points at {target} (3 chunks)" in switched.output
     assert await backend.alias_indexes(site) == [target]
 
-    again = await asyncio.to_thread(run, "index", "reembed", "bk")
+    again = await run("index", "reembed", "bk")
     assert again.exit_code == 1 and "already uses" in again.output
-    unknown = await asyncio.to_thread(run, "index", "reembed", "nosuch")
+    unknown = await run("index", "reembed", "nosuch")
     assert unknown.exit_code == 1 and "No site" in unknown.output
 
     old = SPEC.embedding_model_version
-    back = await asyncio.to_thread(run, "index", "switch-alias", "bk", "--model-version", old)
+    back = await run("index", "switch-alias", "bk", "--model-version", old)
     assert back.exit_code == 0, back.output
     assert await backend.alias_indexes(site) == [live]
 
@@ -635,35 +644,24 @@ async def test_the_cli_checks_chunks_against_the_sites_current_settings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    environment = {
-        "DATABASE_URL": f"sqlite:///{tmp_path}/tenants.db",
-        "INDEX_PREFIX": prefix,
-        "INDEX_BACKEND": "elasticsearch",
-        "EMBEDDER": "hashing",
-        "LOG_LEVEL": "WARNING",
-    }
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
-    runner = CliRunner()
-
-    async def run(*args: str) -> Result:
-        return await asyncio.to_thread(runner.invoke, cli_app, ["tenant", *args])
+    run = index_cli(monkeypatch, tmp_path, prefix, "hashing")
 
     for slug in ("bk", "empty"):
-        created = await run("create", slug, "--slug", slug, "-d", "www.example.com")
+        created = await run("tenant", "create", slug, "--slug", slug, "-d", "www.example.com")
         assert created.exit_code == 0, created.output
     await seed(backend, site)
 
-    clean = await run("check", "--chunks", "--json")
+    clean = await run("tenant", "check", "--chunks", "--json")
     assert clean.exit_code == 0, clean.output  # a site not ingested yet is only a warning
     assert [(f["code"], f["site"]) for f in json.loads(clean.stdout)] == [
         ("alias-missing", "empty")
     ]
 
-    updated = await run("update", "bk", "-d", "other.example.org", "-l", "en")
+    updated = await run("tenant", "update", "bk", "-d", "other.example.org", "-l", "en")
     assert updated.exit_code == 0, updated.output
-    assert (await run("check", "bk", "--json")).exit_code == 0  # chunks are read only if asked
-    failed = await run("check", "bk", "--chunks", "--json")
+    unasked = await run("tenant", "check", "bk", "--json")
+    assert unasked.exit_code == 0, unasked.output  # chunks are read only if asked
+    failed = await run("tenant", "check", "bk", "--chunks", "--json")
     assert failed.exit_code == 1, failed.output
     details = {f["code"]: f["detail"] for f in json.loads(failed.stdout)}
     assert details.keys() == {"chunk-host", "chunk-locale"}

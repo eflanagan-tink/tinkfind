@@ -28,6 +28,8 @@ from pydantic import (
     field_validator,
 )
 
+from aisearch.tenants.domains import host_allowed, origin_host
+
 if TYPE_CHECKING:
     from aisearch.tenants.models import Tenant
 
@@ -272,6 +274,15 @@ class SiteRef:
             tuple(tenant.locales),
             tuple(tenant.allowed_domains),
         )
+
+    def accepts_locale(self, locale: str) -> bool:
+        """Whether the site takes content in ``locale`` (a site without locales takes any)."""
+        return not self.locales or locale in self.locales
+
+    def accepts_url(self, url: str | None) -> bool:
+        """Whether the site takes content at ``url``: its host is a registered domain (a site
+        without domains takes any, and the URL is not even parsed)."""
+        return not self.allowed_domains or host_allowed(origin_host(url), self.allowed_domains)
 
 
 @dataclass(frozen=True, slots=True)

@@ -444,10 +444,29 @@ class Reindexable(Protocol):
 
 
 @runtime_checkable
-class Inspectable(Reindexable, Protocol):
-    """What ``tenant check`` (:mod:`aisearch.tenants.integrity`) needs from an index backend:
-    the reads of :class:`Reindexable` and a listing of the indexes."""
+class Inspectable(Protocol):
+    """What ``tenant check`` (:mod:`aisearch.tenants.integrity`) reads from an index backend.
+    Another optional capability of an :class:`IndexBackend`."""
 
-    async def list_indexes(self, pattern: str) -> list[str]:
-        """The names of the indexes matching ``pattern`` (``*`` wildcards)."""
+    async def alias_indexes(self, site: SiteRef) -> list[str]:
+        """The concrete indexes the site's alias points at (empty when it does not exist)."""
+        ...
+
+    async def index_model_version(self, index: str) -> str | None:
+        """The model version recorded in an index; ``None`` if the index does not exist."""
+        ...
+
+    def scan_chunks(
+        self, index: str, *, batch_size: int = 100, fields: Sequence[str] | None = None
+    ) -> AsyncIterator[list[tuple[str, dict[str, Any]]]]:
+        """Every chunk of an index as ``(chunk id, stored source)``, in batches; ``fields``
+        limits the source to those."""
+        ...
+
+    async def unowned_indexes(self, prefix: str, sites: Sequence[SiteRef]) -> list[str]:
+        """The ``<prefix>-*`` indexes whose name is none of the given sites'."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release connections (the caller that opened the backend closes it)."""
         ...

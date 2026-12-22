@@ -17,7 +17,7 @@ from typer.testing import CliRunner, Result
 from aisearch.cli import app as cli_app
 from aisearch.db import create_tables, make_engine, make_session_factory, session_scope
 from aisearch.errors import NotFoundError
-from aisearch.tenants.integrity import Finding, check_store
+from aisearch.tenants.integrity import Finding, check_store, load_sites
 from aisearch.tenants.service import TenantService
 
 
@@ -75,7 +75,8 @@ def add_key(database: Path, key_id: str, tenant_id: str, kind: str, key_hash: st
 
 def store_findings(database: Path, ref: str | None = None) -> list[Finding]:
     with service_of(database) as service:
-        return check_store(service.session, ref)
+        stored = load_sites(service.session, ref)
+        return check_store(service.session, stored, orphans=ref is None)
 
 
 def test_a_healthy_store_has_no_findings(database: Path) -> None:

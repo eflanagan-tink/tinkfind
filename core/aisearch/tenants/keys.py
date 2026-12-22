@@ -23,6 +23,7 @@ _PREFIX_BY_KIND: dict[KeyKind, str] = {"secret": "aisk", "public": "aipk"}
 _KIND_BY_PREFIX: dict[str, KeyKind] = {v: k for k, v in _PREFIX_BY_KIND.items()}
 _KEY_PATTERN = re.compile(r"^(aisk|aipk)_([0-9a-f]{12})\.([A-Za-z0-9_-]{43})$")
 _MAX_KEY_LENGTH = 80
+_KEY_HASH = re.compile(r"[0-9a-f]{64}")
 
 # Compared against when a key id is unknown, so a miss costs the same as a bad secret.
 _DUMMY_HASH = hashlib.sha256(b"aisearch-dummy").hexdigest()
@@ -45,6 +46,11 @@ class GeneratedKey:
 
 def hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def is_key_hash(value: object) -> bool:
+    """Whether ``value`` has the shape of what :func:`hash_secret` returns."""
+    return isinstance(value, str) and _KEY_HASH.fullmatch(value) is not None
 
 
 def generate_key(kind: KeyKind) -> GeneratedKey:

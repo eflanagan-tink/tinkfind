@@ -664,12 +664,21 @@ class ElasticsearchIndexBackend(IndexBackend):
         meta = next(iter(response.json().values())).get("mappings", {}).get("_meta", {})
         return meta.get("embedding_model_version")
 
-    async def list_indexes(self, pattern: str) -> list[str]:
-        """The names of the indexes matching ``pattern`` (``*`` wildcards)."""
+    async def unowned_indexes(self, prefix: str, sites: Sequence[SiteRef]) -> list[str]:
+        """The ``<prefix>-*`` indexes whose *name* is none of ``sites``': not its generations
+        and not one of its chunk indexes (of any model, so those kept for a rollback are its
+        own). Not a prefix match on the alias: ``foo`` must not claim the indexes of
+        ``foo-bar``. What an alias points at is not looked at."""
         response = await self._call(
-            "GET", f"/_cat/indices/{pattern}", params={"format": "json", "h": "index"}
+            "GET", f"/_cat/indices/{prefix}-*", params={"format": "json", "h": "index"}
         )
-        return sorted(row["index"] for row in response.json())
+        generations = {self._generations(site) for site in sites}
+        chunk_stems = tuple(index_name(site.index_alias, "") for site in sites)
+        return sorted(
+            name
+            for row in response.json()
+            if (name := row["index"]) not in generations and not name.startswith(chunk_stems)
+        )
 
     async def chunk_count(self, index: str) -> int:
         """Chunks in an index, after a refresh so that writes of the last second count."""
@@ -689,11 +698,12 @@ class ElasticsearchIndexBackend(IndexBackend):
         return name
 
     async def scan_chunks(
-        self, index: str, *, batch_size: int = 100
+        self, index: str, *, batch_size: int = 100, fields: Sequence[str] | None = None
     ) -> AsyncIterator[list[tuple[str, dict[str, Any]]]]:
         """Every chunk of an index as ``(chunk id, stored source)``, in batches, by document and
         ordinal. The stored source has the text, title, url, locale, type, taxonomy, metadata and
-        dates but not the vector or the per-language analysed copies."""
+        dates but not the vector or the per-language analysed copies; ``fields`` returns only those
+        of it that are named."""
         await self._call("POST", f"/{index}/_refresh")
         after: list[Any] | None = None
         while True:
@@ -704,6 +714,8 @@ class ElasticsearchIndexBackend(IndexBackend):
             }
             if after is not None:
                 body["search_after"] = after
+            if fields is not None:
+                body["_source"] = list(fields)
             hits = (await self._call("POST", f"/{index}/_search", body=body)).json()["hits"]["hits"]
             if not hits:
                 return
