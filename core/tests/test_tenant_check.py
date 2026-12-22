@@ -114,6 +114,20 @@ def test_what_got_in_around_the_validators_is_reported(database: Path) -> None:
         store_findings(database, "nosuch")
 
 
+def test_an_unreadable_key_date_is_a_finding_and_the_key_does_not_count(database: Path) -> None:
+    raw(database, "UPDATE api_keys SET expires_at = '0000-00-00 00:00:00'")
+    raw(database, "UPDATE tenants SET locales = '[]'")
+    assert [f.code for f in store_findings(database)] == [
+        "locale-invalid",
+        "key-malformed",
+        "no-active-secret",
+    ]
+    raw(database, "UPDATE api_keys SET expires_at = '2020-01-01 00:00:00.000000'")
+    assert [f.code for f in store_findings(database)] == ["locale-invalid", "no-active-secret"]
+    raw(database, "UPDATE api_keys SET expires_at = '2999-01-01 00:00:00.000000'")
+    assert [f.code for f in store_findings(database)] == ["locale-invalid"]
+
+
 @pytest.fixture
 def cli(database: Path, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
     monkeypatch.setenv("APP_ENV", "local")

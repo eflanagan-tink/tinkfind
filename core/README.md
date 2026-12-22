@@ -141,7 +141,7 @@ Outside `APP_ENV=local` the tables are not created at startup: run `python -m ai
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `slug-invalid`, `domain-invalid`, `locale-invalid` | error | A stored value the service would not have accepted (the index of a slug with characters outside `a-z0-9._-` is not queried) |
-| `key-orphan`, `key-malformed` | error | A key of a site that does not exist; a key with an unknown kind or a damaged hash |
+| `key-orphan`, `key-malformed` | error | A key of a site that does not exist; a key with an unknown kind, a damaged hash or an unreadable date |
 | `no-active-secret` | warning | An enabled site with no active secret key |
 | `alias-missing` | warning | The site has no index yet (normal before the first ingestion) |
 | `alias-multi` | error | The site's alias points at several indexes |

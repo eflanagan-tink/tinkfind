@@ -3,8 +3,8 @@
 The service validates what it writes; these checks look for what got in another way (a hand
 edit, a restore, a change of configuration) and report it. Nothing is repaired.
 
-The JSON columns are read as text and parsed here, so that a value the ORM could not load is a
-finding rather than a crash.
+The JSON and date columns are read as stored and parsed here, so that a value the ORM could not
+load is a finding rather than a crash.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Literal, get_args
 
 from sqlalchemy import Text, select, type_coerce
@@ -144,6 +145,18 @@ def _check_site(site: StoredSite) -> list[Finding]:
     return [Finding("error", code, site.slug, detail) for code, detail in problems]
 
 
+def _moment(stored: object) -> datetime | None:
+    """A date column read without its type: text on SQLite, a ``datetime`` from the MariaDB driver
+    (or text when it is no date, as ``0000-00-00``). Raises ``ValueError`` if unreadable."""
+    if stored is None:
+        return None
+    if isinstance(stored, str):
+        stored = datetime.fromisoformat(stored)
+    if not isinstance(stored, datetime):
+        raise ValueError("not a date")
+    return stored.replace(tzinfo=UTC) if stored.tzinfo is None else stored
+
+
 def check_store(
     session: Session, stored: Sequence[StoredSite], *, orphans: bool = True
 ) -> list[Finding]:
@@ -153,12 +166,19 @@ def check_store(
     sites = {site.id: site for site in stored}
     findings = [finding for site in stored for finding in _check_site(site)]
 
-    keys = select(ApiKey)
+    dates = ("created_at", "revoked_at", "expires_at")
+    keys = select(
+        ApiKey.id,
+        ApiKey.tenant_id,
+        ApiKey.kind,
+        ApiKey.key_hash,
+        *(type_coerce(getattr(ApiKey, name), Text).label(name) for name in dates),
+    )
     if not orphans:
         keys = keys.where(ApiKey.tenant_id.in_(sites))
     now = utcnow()
     with_secret: set[str] = set()
-    for key in session.scalars(keys.order_by(ApiKey.tenant_id, ApiKey.id)):
+    for key in session.execute(keys.order_by(ApiKey.tenant_id, ApiKey.id)):
         site = sites.get(key.tenant_id)
         slug = site.slug if site else None
         if site is None:
@@ -170,7 +190,16 @@ def check_store(
         if not is_key_hash(key.key_hash):
             detail = f"key {key.id}: the stored hash is not 64 lowercase hex characters"
             findings.append(Finding("error", "key-malformed", slug, detail))
-        if key.kind == "secret" and key.is_active(now):
+        moments: dict[str, datetime | None] = {}
+        for name in dates:
+            try:
+                moments[name] = _moment(getattr(key, name))
+            except ValueError:
+                detail = f"key {key.id}: {name} is not a readable date"
+                findings.append(Finding("error", "key-malformed", slug, detail))
+        # A key with an unreadable date cannot be loaded, so it does not work either.
+        readable = len(moments) == len(dates)
+        if key.kind == "secret" and readable and ApiKey(**moments).is_active(now):
             with_secret.add(key.tenant_id)
 
     findings += [
@@ -251,13 +280,16 @@ async def check_indexes(
         elif len(indexes) > 1:
             detail = f"{site.index_alias} points at several indexes: {', '.join(indexes)}"
             findings.append(Finding("error", "alias-multi", site.slug, detail))
+        scannable: list[str] = []  # without a model it is not a chunk index: a scan would fail
         for index in indexes:
             recorded = await backend.index_model_version(index)
+            if recorded is not None:
+                scannable.append(index)
             if recorded != model_version:
                 detail = f"{index} records model {recorded!r}, the configured is {model_version!r}"
                 findings.append(Finding("error", "index-model", site.slug, detail))
         if chunks:
-            findings += await _check_chunks(backend, site, indexes)
+            findings += await _check_chunks(backend, site, scannable)
     if orphans:
         findings += [
             Finding("warning", "index-orphan", None, f"{index} belongs to no site")

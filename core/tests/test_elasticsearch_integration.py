@@ -608,11 +608,12 @@ async def test_check_reports_an_alias_on_several_indexes_and_owns_all_of_them(
     backend: ElasticsearchIndexBackend, site: SiteRef, prefix: str
 ) -> None:
     extra = f"{prefix}-restored"  # named for no site: only the alias makes it this one's
-    await backend._client.put(f"/{extra}")
+    await backend._client.post(f"/{extra}/_doc", json={"x": 1})
     await backend._client.post(
         "/_aliases", json={"actions": [{"add": {"index": extra, "alias": site.index_alias}}]}
     )
-    found = await index_findings(backend, [site], prefix)
+    # With the scan: an index that holds no chunks must not make it fail and hide the findings.
+    found = await index_findings(backend, [site], prefix, chunks=True)
     assert [code for code, _, _ in found] == ["alias-multi", "index-model"]
     assert extra in found[1][2]
 
