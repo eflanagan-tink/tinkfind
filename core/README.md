@@ -150,7 +150,7 @@ unlike the other commands it does not make the tables (or a SQLite file) with `A
 | `alias-is-index` | error | An index bears the alias's name: the site is served from it (its model and chunks are not checked) |
 | `alias-multi` | error | The site's alias points at several indexes |
 | `alias-foreign` | error | The alias points at an index not named for this site and that index's model, possibly another site's |
-| `index-unreadable` | error | A request about one index failed while Elasticsearch still answers. A closed or red index shows with `--chunks` |
+| `index-unreadable` | error | A request about one index, or the listing of all of them, failed while Elasticsearch still answers. A closed or red index shows with `--chunks` |
 | `index-model` | error | The live index was built with another model than the configured `EMBEDDER` |
 | `index-orphan` | warning | A `<INDEX_PREFIX>-*` index of no site. Old model indexes kept for a rollback belong to their site. Another deployment on the same cluster whose prefix starts with yours plus `-` shows up here |
 | `chunk-host`, `chunk-locale` | error | `--chunks` only: one finding per site, with a chunk count and a few document ids |

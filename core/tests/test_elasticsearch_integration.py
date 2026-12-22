@@ -747,6 +747,25 @@ async def test_one_unreadable_index_does_not_discard_the_report(
     assert live in findings[1]["detail"]
 
 
+async def test_a_refused_index_listing_does_not_discard_the_report(
+    backend: ElasticsearchIndexBackend, prefix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = backend._client.request
+
+    async def no_listing(method: str, url: str, **options: Any) -> httpx.Response:
+        if url.startswith("/_cat/"):
+            return httpx.Response(403, json={})
+        return await request(method, url, **options)
+
+    monkeypatch.setattr(backend._client, "request", no_listing)
+    site = SiteRef("tenant", "bk", f"{prefix}-bk", ("fr",))
+    found = await index_findings(backend, [site], prefix)
+    assert [(code, slug) for code, slug, _ in found] == [
+        ("alias-missing", "bk"),
+        ("index-unreadable", None),
+    ]
+
+
 @pytest.mark.parametrize("failure", ["gone", "refusing"])
 async def test_check_stops_when_elasticsearch_fails_altogether_midway(
     backend: ElasticsearchIndexBackend,

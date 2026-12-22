@@ -332,9 +332,16 @@ async def check_indexes(
         findings += found
         in_use.update(served)
     if orphans:
+        try:
+            unowned = await backend.unowned_indexes(prefix, sites)
+        except UnavailableError:
+            await backend.ping()  # as above: only a service that answers makes it a finding
+            detail = f"the {prefix}-* indexes could not be listed (the log has the error)"
+            findings.append(Finding("error", "index-unreadable", None, detail))
+            unowned = []
         findings += [
             Finding("warning", "index-orphan", None, f"{index} belongs to no site")
-            for index in await backend.unowned_indexes(prefix, sites)
+            for index in unowned
             if index not in in_use
         ]
     return findings
