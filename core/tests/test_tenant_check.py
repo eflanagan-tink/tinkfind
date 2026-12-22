@@ -160,6 +160,16 @@ def test_warnings_pass_errors_fail_and_json_is_all_of_stdout(
     assert "1 error(s), 1 warning(s). Index checks skipped." in failed.stdout
 
 
+def test_a_damaged_id_cannot_forge_or_hide_a_line_of_the_report(
+    cli: CliRunner, database: Path
+) -> None:
+    add_key(database, "k\n\x1b[2Jé\rdemo", "ten_gone", "secret", "a" * 64)
+    result = check(cli, "--no-index")
+    assert result.exit_code == 1
+    finding, _summary = result.stdout.splitlines()
+    assert r"key k\n\x1b[2Jé\rdemo belongs to" in finding
+
+
 def test_a_missing_database_file_is_an_error_and_is_not_created(
     cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

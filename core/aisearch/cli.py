@@ -184,6 +184,12 @@ def tenant_list() -> None:
             _show_tenant(tenant)
 
 
+def _printable(text: str) -> str:
+    """``text`` with its control characters escaped: a damaged id quoted in a finding must not
+    move the cursor, or start a line that passes for another finding."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 @tenant_app.command("check")
 def tenant_check(
     site: Annotated[
@@ -252,10 +258,9 @@ def tenant_check(
         typer.echo(json.dumps([asdict(finding) for finding in findings], indent=2))
     else:
         for finding in findings:
-            name = finding.site or "-"
             typer.secho(
-                f"{name if name.isprintable() else repr(name)}  {finding.severity:<7}  "
-                f"{finding.code}  {finding.detail}",
+                f"{_printable(finding.site or '-')}  {finding.severity:<7}  "
+                f"{finding.code}  {_printable(finding.detail)}",
                 fg=typer.colors.RED if finding.severity == "error" else typer.colors.YELLOW,
             )
         typer.echo(
