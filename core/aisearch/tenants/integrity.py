@@ -20,7 +20,7 @@ from sqlalchemy import Text, select, type_coerce
 from sqlalchemy.orm import Session
 
 from aisearch.db import utcnow
-from aisearch.errors import NotFoundError
+from aisearch.errors import NotFoundError, UnavailableError
 from aisearch.interfaces import Inspectable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
 from aisearch.tenants.domains import normalize_domain
@@ -36,6 +36,8 @@ _QUERYABLE_SLUG = re.compile(r"[a-z0-9._-]+")
 _SCAN_BATCH = 500
 _SCAN_FIELDS = ("doc_id", "url", "locale")
 _EXAMPLES = 3
+_SITE_DATES = ("created_at", "updated_at")
+_KEY_DATES = ("created_at", "revoked_at", "expires_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,8 @@ class StoredSite:
     enabled: bool
     domains: object  # as stored: a list of strings unless someone edited the row
     locales: object
+    created_at: object  # as stored: see _moment
+    updated_at: object
 
 
 def _json(stored: object) -> object:
@@ -77,12 +81,13 @@ def load_sites(session: Session, ref: str | None = None) -> list[StoredSite]:
         Tenant.enabled,
         type_coerce(Tenant.allowed_domains, Text),
         type_coerce(Tenant.locales, Text),
+        *(type_coerce(getattr(Tenant, name), Text) for name in _SITE_DATES),
     ).order_by(Tenant.slug)
     if ref is not None:
         query = query.where((Tenant.id == ref) | (Tenant.slug == ref))
     sites = [
-        StoredSite(tenant_id, str(slug), enabled, _json(domains), _json(locales))
-        for tenant_id, slug, enabled, domains, locales in session.execute(query)
+        StoredSite(tenant_id, str(slug), enabled, _json(domains), _json(locales), *dates)
+        for tenant_id, slug, enabled, domains, locales, *dates in session.execute(query)
     ]
     if ref is not None and not sites:
         raise NotFoundError(f"No site {ref!r}.")
@@ -124,6 +129,30 @@ def _domain_problem(value: object) -> str | None:
     return None if normalized == value else f"{value!r} should be stored as {normalized!r}"
 
 
+def _moment(stored: object) -> datetime | None:
+    """A date column read without its type: text on SQLite, a ``datetime`` from the MariaDB driver
+    (or text when it is no date, as ``0000-00-00``). Raises ``ValueError`` if unreadable."""
+    if stored is None:
+        return None
+    if isinstance(stored, str):
+        stored = datetime.fromisoformat(stored)
+    if not isinstance(stored, datetime):
+        raise ValueError("not a date")
+    return stored.replace(tzinfo=UTC) if stored.tzinfo is None else stored
+
+
+def _moments(row: object, names: Sequence[str]) -> tuple[dict[str, datetime | None], list[str]]:
+    """The date columns ``names`` of a row, and the names of those that cannot be read."""
+    moments: dict[str, datetime | None] = {}
+    unreadable: list[str] = []
+    for name in names:
+        try:
+            moments[name] = _moment(getattr(row, name))
+        except ValueError:
+            unreadable.append(name)
+    return moments, unreadable
+
+
 def _check_site(site: StoredSite) -> list[Finding]:
     problems: list[tuple[str, str]] = []
     if not valid_slug(site.slug):
@@ -142,19 +171,9 @@ def _check_site(site: StoredSite) -> list[Finding]:
             for v in site.locales
             if v not in SUPPORTED_LOCALES
         ]
+    _, unreadable = _moments(site, _SITE_DATES)
+    problems += [("date-invalid", f"{name} is not a readable date") for name in unreadable]
     return [Finding("error", code, site.slug, detail) for code, detail in problems]
-
-
-def _moment(stored: object) -> datetime | None:
-    """A date column read without its type: text on SQLite, a ``datetime`` from the MariaDB driver
-    (or text when it is no date, as ``0000-00-00``). Raises ``ValueError`` if unreadable."""
-    if stored is None:
-        return None
-    if isinstance(stored, str):
-        stored = datetime.fromisoformat(stored)
-    if not isinstance(stored, datetime):
-        raise ValueError("not a date")
-    return stored.replace(tzinfo=UTC) if stored.tzinfo is None else stored
 
 
 def check_store(
@@ -166,13 +185,12 @@ def check_store(
     sites = {site.id: site for site in stored}
     findings = [finding for site in stored for finding in _check_site(site)]
 
-    dates = ("created_at", "revoked_at", "expires_at")
     keys = select(
         ApiKey.id,
         ApiKey.tenant_id,
         ApiKey.kind,
         ApiKey.key_hash,
-        *(type_coerce(getattr(ApiKey, name), Text).label(name) for name in dates),
+        *(type_coerce(getattr(ApiKey, name), Text).label(name) for name in _KEY_DATES),
     )
     if not orphans:
         keys = keys.where(ApiKey.tenant_id.in_(sites))
@@ -190,16 +208,12 @@ def check_store(
         if not is_key_hash(key.key_hash):
             detail = f"key {key.id}: the stored hash is not 64 lowercase hex characters"
             findings.append(Finding("error", "key-malformed", slug, detail))
-        moments: dict[str, datetime | None] = {}
-        for name in dates:
-            try:
-                moments[name] = _moment(getattr(key, name))
-            except ValueError:
-                detail = f"key {key.id}: {name} is not a readable date"
-                findings.append(Finding("error", "key-malformed", slug, detail))
+        moments, unreadable = _moments(key, _KEY_DATES)
+        for name in unreadable:
+            detail = f"key {key.id}: {name} is not a readable date"
+            findings.append(Finding("error", "key-malformed", slug, detail))
         # A key with an unreadable date cannot be loaded, so it does not work either.
-        readable = len(moments) == len(dates)
-        if key.kind == "secret" and readable and ApiKey(**moments).is_active(now):
+        if key.kind == "secret" and not unreadable and ApiKey(**moments).is_active(now):
             with_secret.add(key.tenant_id)
 
     findings += [
@@ -226,34 +240,73 @@ class _Tally:
             self.documents.append(document_id)
 
 
-async def _check_chunks(
-    backend: Inspectable, site: SiteRef, indexes: Sequence[str]
-) -> list[Finding]:
-    """Chunks the ingestion rules would now refuse."""
+async def _scan(
+    backend: Inspectable, site: SiteRef, index: str, hosts: _Tally, locales: _Tally
+) -> None:
+    """Tally the chunks of ``index`` that the ingestion rules would now refuse."""
+    scan = backend.scan_chunks(index, batch_size=_SCAN_BATCH, fields=_SCAN_FIELDS)
+    async for rows in scan:
+        for _, stored in rows:
+            document_id = str(stored.get("doc_id"))
+            url = stored.get("url")
+            if not site.accepts_url(url if isinstance(url, str) else None):
+                hosts.add(document_id)
+            if not site.accepts_locale(stored.get("locale")):
+                locales.add(document_id)
+
+
+async def _check_alias(
+    backend: Inspectable, site: SiteRef, model_version: str, *, chunks: bool
+) -> tuple[list[Finding], list[str]]:
+    """The findings of one site's index, and the indexes the site is served from."""
+    alias = site.index_alias
+
+    def error(code: str, detail: str) -> Finding:
+        return Finding("error", code, site.slug, detail)
+
+    async def unreadable(index: str) -> Finding:
+        await backend.ping()  # no answer at all: raises, and the whole check stops
+        return error("index-unreadable", f"{index} could not be read (the log has the error)")
+
+    try:
+        indexes = await backend.alias_indexes(site)
+        if not indexes:
+            if await backend.index_exists(alias):
+                detail = f"{alias} is an index, not an alias: the site is served from it"
+                return [error("alias-is-index", detail)], [alias]
+            detail = f"no alias {alias} (normal before the first ingestion)"
+            return [Finding("warning", "alias-missing", site.slug, detail)], []
+    except UnavailableError:
+        return [await unreadable(alias)], []
+
+    findings: list[Finding] = []
+    if len(indexes) > 1:
+        detail = f"{alias} points at several indexes: {', '.join(indexes)}"
+        findings.append(error("alias-multi", detail))
     hosts, locales = _Tally(), _Tally()
     for index in indexes:  # one by one: a sort across indexes could skip tied chunks
-        scan = backend.scan_chunks(index, batch_size=_SCAN_BATCH, fields=_SCAN_FIELDS)
-        async for rows in scan:
-            for _, stored in rows:
-                document_id = str(stored.get("doc_id"))
-                url = stored.get("url")
-                if not site.accepts_url(url if isinstance(url, str) else None):
-                    hosts.add(document_id)
-                if not site.accepts_locale(stored.get("locale")):
-                    locales.add(document_id)
-    return [
-        Finding(
-            "error",
-            code,
-            site.slug,
-            f"{tally.chunks} chunk(s) {what}, e.g. in {', '.join(tally.documents)}",
-        )
+        try:
+            recorded = await backend.index_model_version(index)
+            if not backend.is_chunk_index(site, index, recorded):
+                detail = f"{alias} points at {index}, which is not named as an index of this site"
+                findings.append(error("alias-foreign", detail))
+            if recorded != model_version:
+                detail = f"{index} records model {recorded!r}, the configured is {model_version!r}"
+                findings.append(error("index-model", detail))
+            # Without a model it is not a chunk index: a scan would fail.
+            if chunks and recorded is not None:
+                await _scan(backend, site, index, hosts, locales)
+        except UnavailableError:
+            findings.append(await unreadable(index))
+    findings += [
+        error(code, f"{tally.chunks} chunk(s) {what}, e.g. in {', '.join(tally.documents)}")
         for code, what, tally in (
             ("chunk-host", "with a URL outside the site's domains", hosts),
             ("chunk-locale", "in a locale the site does not have", locales),
         )
         if tally.chunks
     ]
+    return findings, indexes
 
 
 async def check_indexes(
@@ -266,34 +319,22 @@ async def check_indexes(
     orphans: bool = True,
 ) -> list[Finding]:
     """Findings in the indexes of ``sites``. ``orphans`` also reports the ``<prefix>-*`` indexes
-    of no site: only meaningful when ``sites`` is every site. ``chunks`` reads every chunk."""
+    of no site: only meaningful when ``sites`` is every site. ``chunks`` reads every chunk.
+
+    An index that cannot be read is a finding; a service that does not answer raises
+    :class:`UnavailableError`."""
     findings: list[Finding] = []
-    behind_alias: set[str] = set()
+    in_use: set[str] = set()
     for site in sites:
         if not _QUERYABLE_SLUG.fullmatch(site.slug):
             continue
-        indexes = await backend.alias_indexes(site)
-        behind_alias.update(indexes)
-        if not indexes:
-            detail = f"no alias {site.index_alias} (normal before the first ingestion)"
-            findings.append(Finding("warning", "alias-missing", site.slug, detail))
-        elif len(indexes) > 1:
-            detail = f"{site.index_alias} points at several indexes: {', '.join(indexes)}"
-            findings.append(Finding("error", "alias-multi", site.slug, detail))
-        scannable: list[str] = []  # without a model it is not a chunk index: a scan would fail
-        for index in indexes:
-            recorded = await backend.index_model_version(index)
-            if recorded is not None:
-                scannable.append(index)
-            if recorded != model_version:
-                detail = f"{index} records model {recorded!r}, the configured is {model_version!r}"
-                findings.append(Finding("error", "index-model", site.slug, detail))
-        if chunks:
-            findings += await _check_chunks(backend, site, scannable)
+        found, served = await _check_alias(backend, site, model_version, chunks=chunks)
+        findings += found
+        in_use.update(served)
     if orphans:
         findings += [
             Finding("warning", "index-orphan", None, f"{index} belongs to no site")
             for index in await backend.unowned_indexes(prefix, sites)
-            if index not in behind_alias
+            if index not in in_use
         ]
     return findings

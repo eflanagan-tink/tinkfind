@@ -20,9 +20,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Protocol
 
 import typer
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from aisearch.config import Settings, load_settings
-from aisearch.db import create_tables, make_engine, make_session_factory, session_scope, utcnow
+from aisearch.db import (
+    create_tables,
+    make_engine,
+    make_session_factory,
+    missing_tables,
+    session_scope,
+    sqlite_file,
+    utcnow,
+)
 from aisearch.errors import AppError, ConfigError
 from aisearch.interfaces import Inspectable, Reindexable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
@@ -47,16 +57,38 @@ app.add_typer(index_app, name="index")
 KeyKindOption = Annotated[str, typer.Argument(help="secret or public")]
 
 
+def _existing_engine(url: str) -> Engine:
+    """An engine on a database that is already there, for a command that must create nothing."""
+    path = sqlite_file(url)
+    if path is not None and not path.is_file():
+        raise _fail(f"There is no database file {path.resolve()} (see DATABASE_URL).")
+    engine = make_engine(url)
+    if missing := missing_tables(engine):
+        raise _fail(f"The database has no table {', '.join(missing)} ('init-db' creates them).")
+    return engine
+
+
 @contextmanager
-def _service() -> Iterator[TenantService]:
-    """A tenant service in one committed transaction; errors become a message and exit code 1."""
+def _service(*, read_only: bool = False) -> Iterator[TenantService]:
+    """A tenant service in one committed transaction; errors become a message and exit code 1.
+    With ``read_only`` nothing is created, and a database failure is such a message too."""
     try:
         settings = load_settings()
-        engine = make_engine(settings.database_url)
-        if settings.is_local:
-            create_tables(engine)
-        with session_scope(make_session_factory(engine)) as session:
-            yield TenantService(session)
+        try:
+            if read_only:
+                engine = _existing_engine(settings.database_url)
+            else:
+                engine = make_engine(settings.database_url)
+                if settings.is_local:
+                    create_tables(engine)
+            with session_scope(make_session_factory(engine)) as session:
+                yield TenantService(session)
+        # ImportError: no driver for the URL. ValueError: a URL that cannot be parsed.
+        except (SQLAlchemyError, ImportError, ValueError) as exc:
+            if not read_only:
+                raise
+            # Only the kind of error: its text can quote the URL.
+            raise _fail(f"The tenant database cannot be read ({type(exc).__name__}).") from None
     except (AppError, ConfigError) as exc:
         typer.secho(f"Error: {getattr(exc, 'detail', None) or exc}", fg=typer.colors.RED, err=True)
         extra = getattr(exc, "extra", {}).get("errors")
@@ -157,10 +189,12 @@ def tenant_check(
     ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Print the findings as JSON")] = False,
 ) -> None:
-    """Check the integrity of the tenant data and of the site indexes. Repairs nothing.
+    """Check the integrity of the tenant data and of the site indexes. Repairs and creates
+    nothing.
 
-    Exit code 0: clean, or warnings only. 1: an error finding, or the check could not run.
-    2: the index configuration is unusable (an unknown INDEX_BACKEND or EMBEDDER).
+    Exit code 0: clean, or warnings only. 1: an error finding, or the check could not run (no
+    such site, or the database or Elasticsearch cannot be read). 2: the index configuration is
+    unusable (an unknown INDEX_BACKEND or EMBEDDER).
     """
     from aisearch import registry
     from aisearch.logconfig import configure_logging
@@ -168,7 +202,7 @@ def tenant_check(
 
     # Logs go to stderr: stdout is the report.
     configure_logging(os.environ.get("LOG_LEVEL", "WARNING"), stream=sys.stderr)
-    with _service() as service:
+    with _service(read_only=True) as service:
         settings = load_settings()
         stored = load_sites(service.session, site)
         findings = check_store(service.session, stored, orphans=site is None)

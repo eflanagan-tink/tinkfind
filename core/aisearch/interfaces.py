@@ -463,6 +463,19 @@ class Inspectable(Protocol):
         limits the source to those."""
         ...
 
+    async def ping(self) -> None:
+        """Raise :class:`~aisearch.errors.UnavailableError` unless the service answers,
+        whatever the state of its indexes."""
+        ...
+
+    async def index_exists(self, name: str) -> bool:
+        """Whether an index (or an alias) of this name exists."""
+        ...
+
+    def is_chunk_index(self, site: SiteRef, name: str, model_version: str | None = None) -> bool:
+        """Whether ``name`` is the site's chunk index of ``model_version`` (any model if None)."""
+        ...
+
     async def unowned_indexes(self, prefix: str, sites: Sequence[SiteRef]) -> list[str]:
         """The ``<prefix>-*`` indexes whose name is none of the given sites'."""
         ...

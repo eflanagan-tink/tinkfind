@@ -664,20 +664,38 @@ class ElasticsearchIndexBackend(IndexBackend):
         meta = next(iter(response.json().values())).get("mappings", {}).get("_meta", {})
         return meta.get("embedding_model_version")
 
+    async def ping(self) -> None:
+        """Raise :class:`UnavailableError` unless Elasticsearch answers. Unlike :meth:`health`,
+        the state of its indexes does not count: this tells a failing index from a failing
+        service."""
+        await self._call("GET", "/_cluster/health")
+
+    async def index_exists(self, name: str) -> bool:
+        """Whether an index (or an alias) of this name exists."""
+        response = await self._call("HEAD", f"/{name}", expected=(200, 404))
+        return response.status_code == 200
+
+    def is_chunk_index(self, site: SiteRef, name: str, model_version: str | None = None) -> bool:
+        """Whether ``name`` is a chunk index of the site: with ``model_version``, exactly the one
+        of that model; without, one of any model (so those kept for a rollback too). Never a
+        prefix match on the alias: ``foo`` does not claim the indexes of ``foo-bar``."""
+        if model_version is None:
+            return name.startswith(index_name(site.index_alias, ""))
+        return name == index_name(site.index_alias, model_version)
+
     async def unowned_indexes(self, prefix: str, sites: Sequence[SiteRef]) -> list[str]:
         """The ``<prefix>-*`` indexes whose *name* is none of ``sites``': not its generations
-        and not one of its chunk indexes (of any model, so those kept for a rollback are its
-        own). Not a prefix match on the alias: ``foo`` must not claim the indexes of
-        ``foo-bar``. What an alias points at is not looked at."""
+        and not one of its chunk indexes (:meth:`is_chunk_index`). What an alias points at is
+        not looked at."""
         response = await self._call(
             "GET", f"/_cat/indices/{prefix}-*", params={"format": "json", "h": "index"}
         )
         generations = {self._generations(site) for site in sites}
-        chunk_stems = tuple(index_name(site.index_alias, "") for site in sites)
         return sorted(
             name
             for row in response.json()
-            if (name := row["index"]) not in generations and not name.startswith(chunk_stems)
+            if (name := row["index"]) not in generations
+            and not any(self.is_chunk_index(site, name) for site in sites)
         )
 
     async def chunk_count(self, index: str) -> int:

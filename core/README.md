@@ -122,7 +122,8 @@ Outside `APP_ENV=local` the tables are not created at startup: run `python -m ai
 ### Check tenant data
 
 `tenant check` looks for data that got in around the service's validators (a hand edit, a restore, a changed
-`EMBEDDER`) and for indexes that no longer match it. It only reads and repairs nothing.
+`EMBEDDER`) and for indexes that no longer match it. It only reads: it repairs nothing and creates nothing, so
+unlike the other commands it does not make the tables (or a SQLite file) with `APP_ENV=local`.
 
 ```bash
 .venv/bin/python -m aisearch.cli tenant check                  # every site, and keys and indexes of no site
@@ -135,16 +136,21 @@ Outside `APP_ENV=local` the tables are not created at startup: run `python -m ai
 - `--chunks`: also reads **every** indexed chunk, to find URLs outside the site's domains and locales the site no
   longer has. Off by default: it takes as long as the index is large.
 - `--json`: the findings as a JSON list (`severity`, `code`, `site`, `detail`) on stdout.
-- Exit code 0: clean, or warnings only. 1: at least one error, or the check could not run (unknown site,
-  Elasticsearch unreachable). 2: unknown `INDEX_BACKEND` or `EMBEDDER`, or bad options.
+- Exit code 0: clean, or warnings only. 1: at least one error, or the check could not run (unknown site, no
+  database file or tables, database or Elasticsearch unreachable; then nothing is printed on stdout). 2: unknown
+  `INDEX_BACKEND` or `EMBEDDER`, or bad options.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `slug-invalid`, `domain-invalid`, `locale-invalid` | error | A stored value the service would not have accepted (the index of a slug with characters outside `a-z0-9._-` is not queried) |
+| `date-invalid` | error | A site's `created_at` or `updated_at` cannot be read, so the site cannot be loaded |
 | `key-orphan`, `key-malformed` | error | A key of a site that does not exist; a key with an unknown kind, a damaged hash or an unreadable date |
 | `no-active-secret` | warning | An enabled site with no active secret key |
 | `alias-missing` | warning | The site has no index yet (normal before the first ingestion) |
+| `alias-is-index` | error | An index bears the alias's name: the site is served from it (its model and chunks are not checked) |
 | `alias-multi` | error | The site's alias points at several indexes |
+| `alias-foreign` | error | The alias points at an index not named for this site and that index's model, possibly another site's |
+| `index-unreadable` | error | A request about one index failed while Elasticsearch still answers. A closed or red index shows with `--chunks` |
 | `index-model` | error | The live index was built with another model than the configured `EMBEDDER` |
 | `index-orphan` | warning | A `<INDEX_PREFIX>-*` index of no site. Old model indexes kept for a rollback belong to their site. Another deployment on the same cluster whose prefix starts with yours plus `-` shows up here |
 | `chunk-host`, `chunk-locale` | error | `--chunks` only: one finding per site, with a chunk count and a few document ids |

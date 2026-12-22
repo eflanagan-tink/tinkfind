@@ -128,6 +128,14 @@ def test_an_unreadable_key_date_is_a_finding_and_the_key_does_not_count(database
     assert [f.code for f in store_findings(database)] == ["locale-invalid"]
 
 
+def test_an_unreadable_site_date_is_a_finding(database: Path) -> None:
+    raw(database, "UPDATE tenants SET created_at = '0000-00-00 00:00:00', updated_at = 'soon'")
+    assert [(f.code, f.site, f.detail.split()[0]) for f in store_findings(database)] == [
+        ("date-invalid", "demo", "created_at"),
+        ("date-invalid", "demo", "updated_at"),
+    ]
+
+
 @pytest.fixture
 def cli(database: Path, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
     monkeypatch.setenv("APP_ENV", "local")
@@ -157,11 +165,34 @@ def test_warnings_pass_errors_fail_and_json_is_all_of_stdout(
     assert "1 error(s), 1 warning(s). Index checks skipped." in failed.stdout
 
 
+def test_a_missing_database_file_is_an_error_and_is_not_created(
+    cli: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wrong = tmp_path / "wrong.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{wrong}")
+    result = check(cli, "--no-index", "--json")
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert "no database file" in result.stderr
+    assert not wrong.exists()
+
+
+def test_a_missing_table_is_an_error_and_is_not_recreated(cli: CliRunner, database: Path) -> None:
+    raw(database, "DROP TABLE api_keys")
+    result = check(cli, "--no-index", "--json")
+    assert (result.exit_code, result.stdout) == (1, "")
+    assert "no table api_keys" in result.stderr
+    with closing(sqlite3.connect(database)) as connection:
+        tables = [name for (name,) in connection.execute("SELECT name FROM sqlite_master")]
+    assert "api_keys" not in tables
+
+
 @pytest.mark.parametrize(
     ("variable", "value", "code", "message"),
     [
         ("ELASTICSEARCH_URL", "http://127.0.0.1:1", 1, "unreachable"),
         ("INDEX_BACKEND", "nosuch", 2, "Unknown index_backend"),
+        ("DATABASE_URL", "mysql+pymysql://u:s3cret@127.0.0.1:1/x", 1, "cannot be read"),
+        ("DATABASE_URL", "not a url s3cret", 1, "cannot be read"),
     ],
 )
 def test_a_check_that_cannot_run_is_a_message_not_a_finding(
@@ -179,3 +210,4 @@ def test_a_check_that_cannot_run_is_a_message_not_a_finding(
     assert isinstance(result.exception, SystemExit)  # no traceback
     assert result.stdout == ""  # the logs of the failure too go to stderr
     assert message in result.stderr
+    assert "s3cret" not in result.output

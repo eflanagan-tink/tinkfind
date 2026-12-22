@@ -11,9 +11,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
-from sqlalchemy import DateTime, Engine, TypeDecorator, create_engine, event
+from sqlalchemy import DateTime, Engine, TypeDecorator, create_engine, event, inspect, make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -60,6 +62,20 @@ def make_engine(url: str) -> Engine:
     return create_engine(url, pool_pre_ping=True)
 
 
+def sqlite_file(url: str) -> Path | None:
+    """The file a SQLite URL names, which connecting creates when it is not there. ``None`` for
+    an in-memory database and for another kind of database."""
+    parsed = make_url(url)
+    if parsed.get_backend_name() != "sqlite":
+        return None
+    database = parsed.database or ""
+    if parsed.query.get("uri"):
+        if parsed.query.get("mode") == "memory":
+            return None
+        database = unquote(database.removeprefix("file:"))
+    return None if database in ("", ":memory:") else Path(database)
+
+
 def make_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(engine, expire_on_commit=False)
 
@@ -68,6 +84,14 @@ def create_tables(engine: Engine) -> None:
     from aisearch.tenants import models  # noqa: F401 - registers the tables on Base
 
     Base.metadata.create_all(engine)
+
+
+def missing_tables(engine: Engine) -> list[str]:
+    """The tables of the models that the database does not have. Creates nothing."""
+    from aisearch.tenants import models  # noqa: F401 - registers the tables on Base
+
+    inspector = inspect(engine)
+    return [name for name in Base.metadata.tables if not inspector.has_table(name)]
 
 
 @contextmanager

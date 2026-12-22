@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +27,7 @@ from aisearch.backends.elasticsearch import ElasticsearchIndexBackend, index_nam
 from aisearch.cli import app as cli_app
 from aisearch.config import Settings
 from aisearch.embedders.hashing import HashingEmbedder, embed_text
-from aisearch.errors import IndexMismatchError
+from aisearch.errors import IndexMismatchError, UnavailableError
 from aisearch.ingestion.chunking import embedding_text
 from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, IndexSpec
 from aisearch.models import Chunk, RetrievalQuery, SiteRef
@@ -614,8 +616,8 @@ async def test_check_reports_an_alias_on_several_indexes_and_owns_all_of_them(
     )
     # With the scan: an index that holds no chunks must not make it fail and hide the findings.
     found = await index_findings(backend, [site], prefix, chunks=True)
-    assert [code for code, _, _ in found] == ["alias-multi", "index-model"]
-    assert extra in found[1][2]
+    assert [code for code, _, _ in found] == ["alias-multi", "alias-foreign", "index-model"]
+    assert extra in found[1][2] and extra in found[2][2]
 
 
 async def test_check_reports_orphan_indexes_by_exact_ownership(
@@ -669,3 +671,117 @@ async def test_the_cli_checks_chunks_against_the_sites_current_settings(
     assert details["chunk-host"].startswith("3 chunk(s)")
     assert details["chunk-host"].endswith("e.g. in 1:fr, 2:en")
     assert details["chunk-locale"].startswith("2 chunk(s)")
+
+
+async def point_alias(
+    backend: ElasticsearchIndexBackend, alias: str, *, old: str, new: str
+) -> None:
+    """Move an alias by hand, as the service never does."""
+    actions = [
+        {"remove": {"index": old, "alias": alias}},
+        {"add": {"index": new, "alias": alias}},
+    ]
+    response = await backend._client.post("/_aliases", json={"actions": actions})
+    response.raise_for_status()
+
+
+async def test_check_fails_an_alias_on_the_index_of_another_site(
+    backend: ElasticsearchIndexBackend,
+    prefix: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = index_cli(monkeypatch, tmp_path, prefix, "hashing")
+    sites, own = {}, {}
+    # "foo-v1-x" is a slug whose index names begin as those of "foo" do.
+    for slug in ("foo", "foo-bar", "foo-v1-x"):
+        created = await run("tenant", "create", slug, "--slug", slug)
+        assert created.exit_code == 0, created.output
+        sites[slug] = SiteRef(slug, slug, f"{prefix}-{slug}", ("fr", "en"))
+        await backend.ensure_index(sites[slug], SPEC)
+        own[slug] = index_name(sites[slug].index_alias, SPEC.embedding_model_version)
+    assert (await run("tenant", "check")).exit_code == 0
+
+    alias = sites["foo"].index_alias
+    await point_alias(backend, alias, old=own["foo"], new=own["foo-bar"])
+
+    for args in ((), ("foo",)):
+        failed = await run("tenant", "check", *args, "--json")
+        assert failed.exit_code == 1, failed.output
+        assert [(f["code"], f["site"]) for f in json.loads(failed.stdout)] == [
+            ("alias-foreign", "foo")
+        ]
+    neighbour = await run("tenant", "check", "foo-bar", "--json")
+    assert (neighbour.exit_code, json.loads(neighbour.stdout)) == (0, [])
+
+    await point_alias(backend, alias, old=own["foo-bar"], new=own["foo-v1-x"])
+    found = await index_findings(backend, [sites["foo"]], prefix, orphans=False)
+    assert [code for code, _, _ in found] == ["alias-foreign"]
+
+
+async def test_check_reports_an_index_in_the_place_of_the_alias(
+    backend: ElasticsearchIndexBackend, prefix: str
+) -> None:
+    site = SiteRef("tenant", "bk", f"{prefix}-bk", ("fr",))
+    (await backend._client.put(f"/{site.index_alias}")).raise_for_status()
+    # Neither "missing" nor an orphan: the site is served from it.
+    found = await index_findings(backend, [site], prefix)
+    assert [(code, slug) for code, slug, _ in found] == [("alias-is-index", "bk")]
+
+
+async def test_one_unreadable_index_does_not_discard_the_report(
+    backend: ElasticsearchIndexBackend,
+    site: SiteRef,
+    prefix: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = index_cli(monkeypatch, tmp_path, prefix, "hashing")
+    for slug in ("bk", "other"):  # "other" registers a domain its chunks are not on
+        created = await run("tenant", "create", slug, "--slug", slug, "-d", "www.example.net")
+        assert created.exit_code == 0, created.output
+    with closing(sqlite3.connect(tmp_path / "tenants.db")) as connection, connection:
+        connection.execute("UPDATE tenants SET created_at = '0000-00-00' WHERE slug = 'bk'")
+    live = await seed(backend, site)
+    other = SiteRef("t2", "other", f"{prefix}-other", ("fr", "en"))
+    await backend.ensure_index(other, SPEC)
+    await backend.upsert_document(other, "3:fr", chunks("3:fr", ["Un texte"]))
+    (await backend._client.post(f"/{live}/_close")).raise_for_status()
+
+    result = await run("tenant", "check", "--chunks", "--json")
+
+    assert result.exit_code == 1, result.output
+    findings = json.loads(result.stdout)
+    assert [(f["code"], f["site"]) for f in findings] == [
+        ("date-invalid", "bk"),
+        ("index-unreadable", "bk"),
+        ("chunk-host", "other"),
+    ]
+    assert live in findings[1]["detail"]
+
+
+@pytest.mark.parametrize("failure", ["gone", "refusing"])
+async def test_check_stops_when_elasticsearch_fails_altogether_midway(
+    backend: ElasticsearchIndexBackend,
+    site: SiteRef,
+    prefix: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    await seed(backend, site)
+    request = backend._client.request
+    failing = False
+
+    async def until_the_scan(method: str, url: str, **options: Any) -> httpx.Response:
+        nonlocal failing
+        failing = failing or url.endswith("/_search")
+        if not failing:
+            return await request(method, url, **options)
+        if failure == "gone":
+            raise httpx.ConnectError("gone")
+        return httpx.Response(401, json={})
+
+    monkeypatch.setattr(backend._client, "request", until_the_scan)
+    with pytest.raises(UnavailableError):
+        await index_findings(backend, [site], prefix, chunks=True)
+    assert failing  # it did get as far as the scan
