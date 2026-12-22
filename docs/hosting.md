@@ -328,7 +328,7 @@ Open points (need an owner):
 3. Traces: no backend is deployed; the plan's trace commitment needs a platform decision or a rewording (8.4).
 4. DR: not in the plan. Does the service need a DR stack in KO? Business decision.
 5. PP size and PROD client GO: PP is the client's UAT. For a shared core, who signs PP and gives the PROD GO (the product owner, each affected client)?
-6. Redis and the tenant store are not in the plan: confirm them in the core ADR or choose alternatives (Elasticsearch system index, no shared store). Locally they are replaced by in-memory counters and SQLite (section 12); MariaDB and Redis stay the hosted proposal.
+6. Redis and the tenant store are not in the plan: confirm them in the core ADR or choose alternatives (Elasticsearch system index, no shared store). Locally the tenant store is MariaDB in Docker and the counters are in memory (section 12); MariaDB and Redis stay the hosted proposal.
 7. A Python version and the pipeline's Python build and deploy shape (7.1): Tink has no written standard for either.
 8. Snapshot repository (NFS or object storage), off-host copy tooling, and retention (section 10).
 9. Alloy pipeline for a FastAPI service (8.3), and where alert rules live (8.5).
@@ -343,13 +343,13 @@ No Tink standard was found for sizing AI inference, for LLM hosting, or for a Py
 
 ## 12. Local development (Phase 1)
 
-Decided by the project owner, 2026-12-03. Phase 1 is developed locally, with only the search engine in a container. Nothing here is a hosted-environment design; sections 2 to 11 remain the target.
+Decided by the project owner, 2026-12-03. Phase 1 is developed locally, with the search engine and the tenant store (MariaDB, updated 2026-12-08) in containers. Nothing here is a hosted-environment design; sections 2 to 11 remain the target.
 
 | Concern | Local development | Hosted environments (INT, QA, PP, PROD) |
 | --- | --- | --- |
-| Elasticsearch | Docker, official image (the only container) | Section 4.3 |
+| Elasticsearch | Docker, official image | Section 4.3 |
 | Core service | Local Python virtualenv, no container | Section 4.2 |
-| Tenants and API keys | SQLite file | MariaDB, through the same DB layer |
+| Tenants and API keys | MariaDB in Docker (LTS), SQLite as a fallback (core/README.md, Setup) | MariaDB, through the same DB layer |
 | Rate-limit counters | In memory, single process | Redis, behind an interface |
 | LLM | Claude through the Anthropic API (ADR-0004): official `anthropic` SDK, default model `claude-opus-5-5`, configurable per site, streaming, `output_config.effort` `low`. API key from the local environment, never committed. | Same provider, key from Vault; in-house LLM later through the same interface |
 | Embedder | bge-m3 on CPU (`EMBEDDER=bge-m3`: dense, 1,024 dimensions, CPU-only PyTorch, model from the local Hugging Face cache; approved 2026-12-04). The deterministic feature-hashing stand-in stays selectable for tests and quick runs | bge-m3, weights from Artifactory loaded from a mounted path in offline mode (section 4.4, core/README.md) |
