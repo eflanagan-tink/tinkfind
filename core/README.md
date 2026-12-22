@@ -119,6 +119,36 @@ so register the content's hosts as well as the widget's origins.
 
 Outside `APP_ENV=local` the tables are not created at startup: run `python -m aisearch.cli init-db` once.
 
+### Check tenant data
+
+`tenant check` looks for data that got in around the service's validators (a hand edit, a restore, a changed
+`EMBEDDER`) and for indexes that no longer match it. It only reads and repairs nothing.
+
+```bash
+.venv/bin/python -m aisearch.cli tenant check                  # every site, and keys and indexes of no site
+.venv/bin/python -m aisearch.cli tenant check demo --chunks    # one site (id or slug), its chunks too
+.venv/bin/python -m aisearch.cli tenant check --no-index --json
+```
+
+- `--no-index`: the tenant database only. The index checks are also skipped when the index backend is not
+  Elasticsearch; either way a notice goes to stderr.
+- `--chunks`: also reads **every** indexed chunk, to find URLs outside the site's domains and locales the site no
+  longer has. Off by default: it takes as long as the index is large.
+- `--json`: the findings as a JSON list (`severity`, `code`, `site`, `detail`) on stdout.
+- Exit code 0: clean, or warnings only. 1: at least one error, or the check could not run (unknown site,
+  Elasticsearch unreachable). 2: unknown `INDEX_BACKEND` or `EMBEDDER`, or bad options.
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `slug-invalid`, `domain-invalid`, `locale-invalid` | error | A stored value the service would not have accepted (the index of a slug with characters outside `a-z0-9._-` is not queried) |
+| `key-orphan`, `key-malformed` | error | A key of a site that does not exist; a key with an unknown kind or a damaged hash |
+| `no-active-secret` | warning | An enabled site with no active secret key |
+| `alias-missing` | warning | The site has no index yet (normal before the first ingestion) |
+| `alias-multi` | error | The site's alias points at several indexes |
+| `index-model` | error | The live index was built with another model than the configured `EMBEDDER` |
+| `index-orphan` | warning | A `<INDEX_PREFIX>-*` index of no site. Old model indexes kept for a rollback belong to their site. Another deployment on the same cluster whose prefix starts with yours plus `-` shows up here |
+| `chunk-host`, `chunk-locale` | error | `--chunks` only: one finding per site, with a chunk count and a few document ids |
+
 ## Widget and demo page
 
 **`/widget/`** serves the `<ai-search>` ES modules read-only from `WIDGET_DIR` (default: the repo's `widget/`), so a

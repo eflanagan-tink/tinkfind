@@ -664,6 +664,13 @@ class ElasticsearchIndexBackend(IndexBackend):
         meta = next(iter(response.json().values())).get("mappings", {}).get("_meta", {})
         return meta.get("embedding_model_version")
 
+    async def list_indexes(self, pattern: str) -> list[str]:
+        """The names of the indexes matching ``pattern`` (``*`` wildcards)."""
+        response = await self._call(
+            "GET", f"/_cat/indices/{pattern}", params={"format": "json", "h": "index"}
+        )
+        return sorted(row["index"] for row in response.json())
+
     async def chunk_count(self, index: str) -> int:
         """Chunks in an index, after a refresh so that writes of the last second count."""
         await self._call("POST", f"/{index}/_refresh")

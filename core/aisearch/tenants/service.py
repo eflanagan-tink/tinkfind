@@ -52,6 +52,10 @@ def slugify(name: str) -> str:
     return slug
 
 
+def valid_slug(slug: str) -> bool:
+    return _SLUG.fullmatch(slug) is not None
+
+
 def _validation(pointer: str, detail: str) -> ValidationProblem:
     return ValidationProblem([{"pointer": pointer, "detail": detail}])
 
@@ -74,7 +78,7 @@ class TenantService:
         if not name:
             raise _validation("/name", "Must not be empty.")
         slug = slug or slugify(name)
-        if not _SLUG.match(slug):
+        if not valid_slug(slug):
             raise _validation("/slug", "Use 2 to 41 characters: a-z, 0-9 and '-'.")
         tenant = Tenant(
             id=f"ten_{secrets.token_hex(6)}",

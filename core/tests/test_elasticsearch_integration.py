@@ -8,8 +8,10 @@ throwaway index prefix (``zz-test-<random>``) and deletes its indexes afterwards
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +30,7 @@ from aisearch.ingestion.chunking import embedding_text
 from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, IndexSpec
 from aisearch.models import Chunk, RetrievalQuery, SiteRef
 from aisearch.reembed import ReindexError, reembed_site, switch_site
+from aisearch.tenants.integrity import check_indexes
 from tests.conftest import TenantKeys, bearer, services_of
 
 pytestmark = pytest.mark.integration
@@ -571,3 +574,99 @@ async def test_the_cli_reembeds_and_switches(
     back = await asyncio.to_thread(run, "index", "switch-alias", "bk", "--model-version", old)
     assert back.exit_code == 0, back.output
     assert await backend.alias_indexes(site) == [live]
+
+
+# --- tenant check ---
+
+
+async def index_findings(
+    backend: ElasticsearchIndexBackend, sites: list[SiteRef], prefix: str, **options: bool
+) -> list[tuple[str, str | None, str]]:
+    found = await check_indexes(backend, sites, prefix, SPEC.embedding_model_version, **options)
+    return [(f.code, f.site, f.detail) for f in found]
+
+
+async def test_check_finds_nothing_wrong_with_a_healthy_site(
+    backend: ElasticsearchIndexBackend, site: SiteRef, prefix: str
+) -> None:
+    await seed(backend, site)
+    await backend.mark_generation(site, "g1")
+    healthy = replace(site, allowed_domains=("www.example.com",))
+    assert await index_findings(backend, [healthy], prefix, chunks=True) == []
+
+
+async def test_check_reports_an_alias_on_several_indexes_and_owns_all_of_them(
+    backend: ElasticsearchIndexBackend, site: SiteRef, prefix: str
+) -> None:
+    extra = f"{prefix}-restored"  # named for no site: only the alias makes it this one's
+    await backend._client.put(f"/{extra}")
+    await backend._client.post(
+        "/_aliases", json={"actions": [{"add": {"index": extra, "alias": site.index_alias}}]}
+    )
+    found = await index_findings(backend, [site], prefix)
+    assert [code for code, _, _ in found] == ["alias-multi", "index-model"]
+    assert extra in found[1][2]
+
+
+async def test_check_reports_orphan_indexes_by_exact_ownership(
+    backend: ElasticsearchIndexBackend, prefix: str
+) -> None:
+    foo = SiteRef("t1", "foo", f"{prefix}-foo", ("fr",))
+    foo_bar = SiteRef("t2", "foo-bar", f"{prefix}-foo-bar", ("fr",))
+    for owner in (foo, foo_bar):
+        await backend.ensure_index(owner, SPEC)
+        await backend.mark_generation(owner, "g1")
+    await backend.create_model_index(foo, ALT_SPEC)  # as kept for a rollback
+
+    assert await index_findings(backend, [foo, foo_bar], prefix) == []
+    # Without the site "foo-bar", "foo" does not claim its indexes by their common start.
+    found = await index_findings(backend, [foo], prefix)
+    assert [(code, detail.split()[0]) for code, _, detail in found] == [
+        ("index-orphan", f"{foo_bar.index_alias}-generations"),
+        ("index-orphan", index_name(foo_bar.index_alias, SPEC.embedding_model_version)),
+    ]
+    assert await index_findings(backend, [foo], prefix, orphans=False) == []
+
+
+async def test_the_cli_checks_chunks_against_the_sites_current_settings(
+    backend: ElasticsearchIndexBackend,
+    site: SiteRef,
+    prefix: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    environment = {
+        "DATABASE_URL": f"sqlite:///{tmp_path}/tenants.db",
+        "INDEX_PREFIX": prefix,
+        "INDEX_BACKEND": "elasticsearch",
+        "EMBEDDER": "hashing",
+        "LOG_LEVEL": "WARNING",
+    }
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    runner = CliRunner()
+
+    async def run(*args: str) -> Result:
+        return await asyncio.to_thread(runner.invoke, cli_app, ["tenant", *args])
+
+    for slug in ("bk", "empty"):
+        created = await run("create", slug, "--slug", slug, "-d", "www.example.com")
+        assert created.exit_code == 0, created.output
+    await seed(backend, site)
+
+    clean = await run("check", "--chunks", "--json")
+    assert clean.exit_code == 0, clean.output  # a site not ingested yet is only a warning
+    assert [(f["code"], f["site"]) for f in json.loads(clean.stdout)] == [
+        ("alias-missing", "empty")
+    ]
+
+    updated = await run("update", "bk", "-d", "other.example.org", "-l", "en")
+    assert updated.exit_code == 0, updated.output
+    assert (await run("check", "bk", "--json")).exit_code == 0  # chunks are read only if asked
+    failed = await run("check", "bk", "--chunks", "--json")
+    assert failed.exit_code == 1, failed.output
+    details = {f["code"]: f["detail"] for f in json.loads(failed.stdout)}
+    assert details.keys() == {"chunk-host", "chunk-locale"}
+    assert details["chunk-host"].startswith("3 chunk(s)")
+    assert details["chunk-host"].endswith("e.g. in 1:fr, 2:en")
+    assert details["chunk-locale"].startswith("2 chunk(s)")

@@ -441,3 +441,13 @@ class Reindexable(Protocol):
     async def aclose(self) -> None:
         """Release connections (the caller that opened the backend closes it)."""
         ...
+
+
+@runtime_checkable
+class Inspectable(Reindexable, Protocol):
+    """What ``tenant check`` (:mod:`aisearch.tenants.integrity`) needs from an index backend:
+    the reads of :class:`Reindexable` and a listing of the indexes."""
+
+    async def list_indexes(self, pattern: str) -> list[str]:
+        """The names of the indexes matching ``pattern`` (``*`` wildcards)."""
+        ...

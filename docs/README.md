@@ -49,6 +49,7 @@ Decisions of the project owner, 2026-12-03. The ADR statuses stay `Proposed` unt
 | 2026-12-04 | Embeddings: the owner approved CPU-only PyTorch (PyTorch's index), the Hugging Face model BAAI/bge-m3 and `transformers` for local development. `EMBEDDER=bge-m3` runs the real embedder on CPU; the reranker stays the lexical stand-in (bge-reranker-v2-m3 is not approved). Switching an existing site is `index reembed` then `index switch-alias`. | ADR-0002, hosting 12, core/README.md |
 | 2026-12-03 | Local development stack: only Elasticsearch in Docker, the core in a Python virtualenv, tenants and API keys in SQLite (MariaDB when hosted), in-memory rate limits (Redis when hosted). | hosting 12 |
 | 2026-12-03 | Refusal rows: synthetic, written from the local instance's content (follows from the VIA Rail decision). | eval/README.md |
+| 2026-12-22 | Tenant integrity check (`tenant check`), implementation choices: read-only, it repairs nothing; warnings do not fail the command; the scan of every indexed chunk is opt-in (`--chunks`). | core/README.md |
 
 ## Open decisions
 

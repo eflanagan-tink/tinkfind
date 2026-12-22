@@ -8,10 +8,13 @@ non-local admin password guard.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -21,7 +24,7 @@ import typer
 from aisearch.config import Settings, load_settings
 from aisearch.db import create_tables, make_engine, make_session_factory, session_scope, utcnow
 from aisearch.errors import AppError, ConfigError
-from aisearch.interfaces import Reindexable
+from aisearch.interfaces import IndexBackend, Inspectable, Reindexable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
 from aisearch.tenants.models import Tenant
 from aisearch.tenants.service import IssuedKey, TenantService
@@ -141,6 +144,84 @@ def tenant_list() -> None:
             _show_tenant(tenant)
 
 
+@tenant_app.command("check")
+def tenant_check(
+    site: Annotated[
+        str | None, typer.Argument(help="Site id or slug; default: every site, and what has none")
+    ] = None,
+    no_index: Annotated[
+        bool, typer.Option("--no-index", help="Check the tenant database only")
+    ] = False,
+    chunks: Annotated[
+        bool, typer.Option("--chunks", help="Also check every indexed chunk (reads everything)")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the findings as JSON")] = False,
+) -> None:
+    """Check the integrity of the tenant data and of the site indexes. Repairs nothing.
+
+    Exit code 0: clean, or warnings only. 1: an error finding, or the check could not run.
+    2: the index configuration is unusable (an unknown INDEX_BACKEND or EMBEDDER).
+    """
+    from aisearch import registry
+    from aisearch.logconfig import configure_logging
+    from aisearch.tenants.integrity import check_indexes, check_store, site_refs
+
+    # Logs go to stderr: stdout is the report.
+    configure_logging(os.environ.get("LOG_LEVEL", "WARNING"), stream=sys.stderr)
+    with _service() as service:
+        settings = load_settings()
+        findings = check_store(service.session, site)
+        sites = site_refs(service.session, settings.index_prefix, site)
+
+    skipped = "--no-index" if no_index else None
+    if not no_index:
+        try:
+            backend = registry.create_index_backend(settings)
+            model_version = registry.embedder_model_version(settings)
+        except ConfigError as exc:
+            raise _fail(str(exc), 2) from exc
+
+        async def main() -> None:
+            nonlocal skipped
+            async with _index_run(backend):
+                if not isinstance(backend, Inspectable):
+                    skipped = "they need INDEX_BACKEND=elasticsearch"
+                    return
+                findings.extend(
+                    await check_indexes(
+                        backend,
+                        sites,
+                        settings.index_prefix,
+                        model_version,
+                        chunks=chunks,
+                        orphans=site is None,
+                    )
+                )
+
+        asyncio.run(main())
+
+    findings.sort(key=lambda finding: finding.site or "")
+    errors = sum(finding.severity == "error" for finding in findings)
+    if skipped:
+        typer.secho(f"Index checks skipped: {skipped}.", fg=typer.colors.YELLOW, err=True)
+    if as_json:
+        typer.echo(json.dumps([asdict(finding) for finding in findings], indent=2))
+    else:
+        for finding in findings:
+            name = finding.site or "-"
+            typer.secho(
+                f"{name if name.isprintable() else repr(name)}  {finding.severity:<7}  "
+                f"{finding.code}  {finding.detail}",
+                fg=typer.colors.RED if finding.severity == "error" else typer.colors.YELLOW,
+            )
+        typer.echo(
+            f"{len(sites)} site(s) checked: {errors} error(s), {len(findings) - errors} warning(s)."
+            + (" Index checks skipped." if skipped else "")
+        )
+    if errors:
+        raise typer.Exit(1)
+
+
 @tenant_app.command("update")
 def tenant_update(
     ref: Annotated[str, typer.Argument(help="Site id or slug")],
@@ -203,9 +284,10 @@ def _index_site(ref: str) -> tuple[Settings, SiteRef, Reindexable]:
 
 
 @asynccontextmanager
-async def _index_run(backend: Reindexable) -> AsyncIterator[None]:
-    """An ``index`` command's work: a re-index or configuration error (a bad EMBEDDER, a missing
-    ``ml`` extra) becomes a message and exit code 1, and the backend is closed whatever happens."""
+async def _index_run(backend: Reindexable | IndexBackend) -> AsyncIterator[None]:
+    """The index work of a command (``index``, ``tenant check``): a re-index, index or
+    configuration error (a bad EMBEDDER, a missing ``ml`` extra) becomes a message and exit code
+    1, and the backend is closed whatever happens."""
     from aisearch.reembed import ReindexError
 
     try:
