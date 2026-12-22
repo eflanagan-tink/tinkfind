@@ -9,10 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,7 +31,7 @@ from aisearch.interfaces import GenerationClosedError, GenerationUnknownError, I
 from aisearch.models import Chunk, RetrievalQuery, SiteRef
 from aisearch.reembed import ReindexError, reembed_site, switch_site
 from aisearch.tenants.integrity import check_indexes
-from tests.conftest import TenantKeys, bearer, services_of
+from tests.conftest import TenantKeys, bearer, raw_sql, services_of
 
 pytestmark = pytest.mark.integration
 
@@ -673,18 +671,6 @@ async def test_the_cli_checks_chunks_against_the_sites_current_settings(
     assert details["chunk-locale"].startswith("2 chunk(s)")
 
 
-async def point_alias(
-    backend: ElasticsearchIndexBackend, alias: str, *, old: str, new: str
-) -> None:
-    """Move an alias by hand, as the service never does."""
-    actions = [
-        {"remove": {"index": old, "alias": alias}},
-        {"add": {"index": new, "alias": alias}},
-    ]
-    response = await backend._client.post("/_aliases", json={"actions": actions})
-    response.raise_for_status()
-
-
 async def test_check_fails_an_alias_on_the_index_of_another_site(
     backend: ElasticsearchIndexBackend,
     prefix: str,
@@ -702,8 +688,7 @@ async def test_check_fails_an_alias_on_the_index_of_another_site(
         own[slug] = index_name(sites[slug].index_alias, SPEC.embedding_model_version)
     assert (await run("tenant", "check")).exit_code == 0
 
-    alias = sites["foo"].index_alias
-    await point_alias(backend, alias, old=own["foo"], new=own["foo-bar"])
+    await backend.switch_alias(sites["foo"], own["foo-bar"])
 
     for args in ((), ("foo",)):
         failed = await run("tenant", "check", *args, "--json")
@@ -714,7 +699,7 @@ async def test_check_fails_an_alias_on_the_index_of_another_site(
     neighbour = await run("tenant", "check", "foo-bar", "--json")
     assert (neighbour.exit_code, json.loads(neighbour.stdout)) == (0, [])
 
-    await point_alias(backend, alias, old=own["foo-bar"], new=own["foo-v1-x"])
+    await backend.switch_alias(sites["foo"], own["foo-v1-x"])
     found = await index_findings(backend, [sites["foo"]], prefix, orphans=False)
     assert [code for code, _, _ in found] == ["alias-foreign"]
 
@@ -740,8 +725,10 @@ async def test_one_unreadable_index_does_not_discard_the_report(
     for slug in ("bk", "other"):  # "other" registers a domain its chunks are not on
         created = await run("tenant", "create", slug, "--slug", slug, "-d", "www.example.net")
         assert created.exit_code == 0, created.output
-    with closing(sqlite3.connect(tmp_path / "tenants.db")) as connection, connection:
-        connection.execute("UPDATE tenants SET created_at = '0000-00-00' WHERE slug = 'bk'")
+    raw_sql(
+        tmp_path / "tenants.db",
+        "UPDATE tenants SET created_at = '0000-00-00' WHERE slug = 'bk'",
+    )
     live = await seed(backend, site)
     other = SiteRef("t2", "other", f"{prefix}-other", ("fr", "en"))
     await backend.ensure_index(other, SPEC)

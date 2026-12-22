@@ -19,6 +19,7 @@ from aisearch.db import create_tables, make_engine, make_session_factory, sessio
 from aisearch.errors import NotFoundError
 from aisearch.tenants.integrity import Finding, check_store, load_sites
 from aisearch.tenants.service import TenantService
+from tests.conftest import raw_sql
 
 
 @contextmanager
@@ -42,14 +43,8 @@ def database(tmp_path: Path) -> Path:
     return path
 
 
-def raw(database: Path, statement: str, *values: object) -> None:
-    """Write as a hand edit would: no validators, and no foreign keys (SQLite's default)."""
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(statement, values)
-
-
 def add_site(database: Path, slug: str, domains: object, locales: object, enabled: int = 1) -> None:
-    raw(
+    raw_sql(
         database,
         "INSERT INTO tenants (id, slug, name, allowed_domains, locales, enabled, created_at,"
         " updated_at) VALUES (?, ?, 'x', ?, ?, ?, '2026-01-01', '2026-01-01')",
@@ -62,7 +57,7 @@ def add_site(database: Path, slug: str, domains: object, locales: object, enable
 
 
 def add_key(database: Path, key_id: str, tenant_id: str, kind: str, key_hash: str) -> None:
-    raw(
+    raw_sql(
         database,
         "INSERT INTO api_keys (id, tenant_id, kind, key_hash, created_at)"
         " VALUES (?, ?, ?, ?, '2026-01-01')",
@@ -115,21 +110,21 @@ def test_what_got_in_around_the_validators_is_reported(database: Path) -> None:
 
 
 def test_an_unreadable_key_date_is_a_finding_and_the_key_does_not_count(database: Path) -> None:
-    raw(database, "UPDATE api_keys SET expires_at = '0000-00-00 00:00:00'")
-    raw(database, "UPDATE tenants SET locales = '[]'")
+    raw_sql(database, "UPDATE api_keys SET expires_at = '0000-00-00 00:00:00'")
+    raw_sql(database, "UPDATE tenants SET locales = '[]'")
     assert [f.code for f in store_findings(database)] == [
         "locale-invalid",
         "key-malformed",
         "no-active-secret",
     ]
-    raw(database, "UPDATE api_keys SET expires_at = '2020-01-01 00:00:00.000000'")
+    raw_sql(database, "UPDATE api_keys SET expires_at = '2020-01-01 00:00:00.000000'")
     assert [f.code for f in store_findings(database)] == ["locale-invalid", "no-active-secret"]
-    raw(database, "UPDATE api_keys SET expires_at = '2999-01-01 00:00:00.000000'")
+    raw_sql(database, "UPDATE api_keys SET expires_at = '2999-01-01 00:00:00.000000'")
     assert [f.code for f in store_findings(database)] == ["locale-invalid"]
 
 
 def test_an_unreadable_site_date_is_a_finding(database: Path) -> None:
-    raw(database, "UPDATE tenants SET created_at = '0000-00-00 00:00:00', updated_at = 'soon'")
+    raw_sql(database, "UPDATE tenants SET created_at = '0000-00-00 00:00:00', updated_at = 'soon'")
     assert [(f.code, f.site, f.detail.split()[0]) for f in store_findings(database)] == [
         ("date-invalid", "demo", "created_at"),
         ("date-invalid", "demo", "updated_at"),
@@ -152,13 +147,13 @@ def check(cli: CliRunner, *args: str) -> Result:
 def test_warnings_pass_errors_fail_and_json_is_all_of_stdout(
     cli: CliRunner, database: Path
 ) -> None:
-    raw(database, "UPDATE api_keys SET revoked_at = '2026-01-01'")
+    raw_sql(database, "UPDATE api_keys SET revoked_at = '2026-01-01'")
     warned = check(cli, "--json")
     assert warned.exit_code == 0, warned.output
     assert [f["code"] for f in json.loads(warned.stdout)] == ["no-active-secret"]
     assert "Index checks skipped" in warned.stderr  # the backend cannot be inspected
 
-    raw(database, "UPDATE tenants SET locales = 'oops'")
+    raw_sql(database, "UPDATE tenants SET locales = 'oops'")
     failed = check(cli, "demo", "--no-index")
     assert failed.exit_code == 1
     assert "demo  error    locale-invalid" in failed.stdout
@@ -177,7 +172,7 @@ def test_a_missing_database_file_is_an_error_and_is_not_created(
 
 
 def test_a_missing_table_is_an_error_and_is_not_recreated(cli: CliRunner, database: Path) -> None:
-    raw(database, "DROP TABLE api_keys")
+    raw_sql(database, "DROP TABLE api_keys")
     result = check(cli, "--no-index", "--json")
     assert (result.exit_code, result.stdout) == (1, "")
     assert "no table api_keys" in result.stderr

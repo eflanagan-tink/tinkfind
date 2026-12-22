@@ -57,13 +57,23 @@ app.add_typer(index_app, name="index")
 KeyKindOption = Annotated[str, typer.Argument(help="secret or public")]
 
 
+def _unreadable(exc: Exception) -> typer.Exit:
+    # Only the kind of error: its text can quote the URL.
+    return _fail(f"The tenant database cannot be read ({type(exc).__name__}).")
+
+
 def _existing_engine(url: str) -> Engine:
     """An engine on a database that is already there, for a command that must create nothing."""
-    path = sqlite_file(url)
-    if path is not None and not path.is_file():
-        raise _fail(f"There is no database file {path.resolve()} (see DATABASE_URL).")
-    engine = make_engine(url)
-    if missing := missing_tables(engine):
+    try:
+        path = sqlite_file(url)
+        if path is not None and not path.is_file():
+            raise _fail(f"There is no database file {path.resolve()} (see DATABASE_URL).")
+        engine = make_engine(url)
+        missing = missing_tables(engine)
+    # ImportError: no driver for the URL. ValueError: a URL that cannot be parsed.
+    except (SQLAlchemyError, ImportError, ValueError) as exc:
+        raise _unreadable(exc) from None
+    if missing:
         raise _fail(f"The database has no table {', '.join(missing)} ('init-db' creates them).")
     return engine
 
@@ -74,21 +84,19 @@ def _service(*, read_only: bool = False) -> Iterator[TenantService]:
     With ``read_only`` nothing is created, and a database failure is such a message too."""
     try:
         settings = load_settings()
+        if read_only:
+            engine = _existing_engine(settings.database_url)
+        else:
+            engine = make_engine(settings.database_url)
+            if settings.is_local:
+                create_tables(engine)
         try:
-            if read_only:
-                engine = _existing_engine(settings.database_url)
-            else:
-                engine = make_engine(settings.database_url)
-                if settings.is_local:
-                    create_tables(engine)
             with session_scope(make_session_factory(engine)) as session:
                 yield TenantService(session)
-        # ImportError: no driver for the URL. ValueError: a URL that cannot be parsed.
-        except (SQLAlchemyError, ImportError, ValueError) as exc:
+        except SQLAlchemyError as exc:
             if not read_only:
                 raise
-            # Only the kind of error: its text can quote the URL.
-            raise _fail(f"The tenant database cannot be read ({type(exc).__name__}).") from None
+            raise _unreadable(exc) from None
     except (AppError, ConfigError) as exc:
         typer.secho(f"Error: {getattr(exc, 'detail', None) or exc}", fg=typer.colors.RED, err=True)
         extra = getattr(exc, "extra", {}).get("errors")

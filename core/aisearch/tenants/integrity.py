@@ -13,13 +13,13 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Literal, get_args
 
 from sqlalchemy import Text, select, type_coerce
 from sqlalchemy.orm import Session
 
-from aisearch.db import utcnow
+from aisearch.db import UTCDateTime, utcnow
 from aisearch.errors import NotFoundError, UnavailableError
 from aisearch.interfaces import Inspectable
 from aisearch.models import SUPPORTED_LOCALES, SiteRef
@@ -138,7 +138,7 @@ def _moment(stored: object) -> datetime | None:
         stored = datetime.fromisoformat(stored)
     if not isinstance(stored, datetime):
         raise ValueError("not a date")
-    return stored.replace(tzinfo=UTC) if stored.tzinfo is None else stored
+    return UTCDateTime().process_result_value(stored, None)
 
 
 def _moments(row: object, names: Sequence[str]) -> tuple[dict[str, datetime | None], list[str]]:
@@ -148,7 +148,7 @@ def _moments(row: object, names: Sequence[str]) -> tuple[dict[str, datetime | No
     for name in names:
         try:
             moments[name] = _moment(getattr(row, name))
-        except ValueError:
+        except (ValueError, OverflowError):  # OverflowError: its UTC time is out of range
             unreadable.append(name)
     return moments, unreadable
 

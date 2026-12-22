@@ -4,8 +4,11 @@ authentication, limits and error shapes."""
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import AsyncIterator, Callable
+from contextlib import closing
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 import pytest
@@ -150,3 +153,9 @@ def public_headers(key: str, origin: str | None = "https://www.example.com") -> 
     if origin:
         headers["Origin"] = origin
     return headers
+
+
+def raw_sql(database: Path, statement: str, *values: object) -> None:
+    """Write as a hand edit would: no validators, and no foreign keys (SQLite's default)."""
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(statement, values)
